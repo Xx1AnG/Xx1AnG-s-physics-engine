@@ -1,0 +1,23 @@
+# CMake build outputs
+build/
+build-*/
+out/
+
+# Visual Studio generated files
+.vs/
+*.user
+*.suo
+*.VC.db
+*.VC.opendb
+
+# Compiled binaries and debug symbols
+*.exe
+*.dll
+*.lib
+*.pdb
+*.ilk
+*.obj
+
+# OS/editor noise
+.DS_Store
+Thumbs.db
