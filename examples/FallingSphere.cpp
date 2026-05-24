@@ -12,12 +12,22 @@ int main() {
 
     World world;
 
+    auto groundShape = std::make_shared<PlaneShape>(Vec3(0.0f, 1.0f, 0.0f), 0.0f);
+    auto ground = std::make_shared<RigidBody>(
+        groundShape,
+        0.0f,
+        Vec3(),
+        Vec3(),
+        true);
+    world.addBody(ground);
+
     auto sphereShape = std::make_shared<SphereShape>(0.5f);
     auto sphere = std::make_shared<RigidBody>(
         sphereShape,
         1.0f,
         Vec3(0.0f, 5.0f, 0.0f),
         Vec3(0.0f, 0.0f, 0.0f));
+    sphere->setMaterial(Material(10000.0f, 80.0f, 0.35f));
 
     world.addBody(sphere);
 

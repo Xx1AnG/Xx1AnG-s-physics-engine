@@ -13,6 +13,9 @@
 #include <memory>
 #include <vector>
 
+#include "mpe/Collision/AABB.h"
+#include "mpe/Collision/Broadphase.h"
+#include "mpe/Collision/CollisionDetection.h"
 #include "mpe/Core/RigidBody.h"
 #include "mpe/Core/Shape.h"
 #include "mpe/Core/World.h"
@@ -23,6 +26,7 @@ namespace {
 struct Demo {
     mpe::World world;
     std::vector<std::shared_ptr<mpe::RigidBody>> spheres;
+    std::vector<std::shared_ptr<mpe::RigidBody>> boxes;
     float simulationTime = 0.0f;
 };
 
@@ -36,14 +40,45 @@ Demo g_demo;
 LARGE_INTEGER g_frequency{};
 LARGE_INTEGER g_lastCounter{};
 float g_accumulator = 0.0f;
+bool g_showDebugOverlay = true;
 
 Demo createDemo() {
     Demo demo;
 
+    auto groundShape = std::make_shared<mpe::PlaneShape>(mpe::Vec3(0.0f, 1.0f, 0.0f), 0.0f);
+    auto ground = std::make_shared<mpe::RigidBody>(
+        groundShape,
+        0.0f,
+        mpe::Vec3(),
+        mpe::Vec3(),
+        true);
+    demo.world.addBody(ground);
+
+    auto platformShape = std::make_shared<mpe::BoxShape>(mpe::Vec3(1.4f, 0.25f, 1.0f));
+    auto platform = std::make_shared<mpe::RigidBody>(
+        platformShape,
+        0.0f,
+        mpe::Vec3(0.0f, 1.0f, 0.0f),
+        mpe::Vec3(),
+        true);
+    platform->setOrientation(mpe::Quat::fromAxisAngle(mpe::Vec3(0.0f, 0.0f, 1.0f), -0.25f));
+    demo.world.addBody(platform);
+    demo.boxes.push_back(platform);
+
+    auto sideBlockShape = std::make_shared<mpe::BoxShape>(mpe::Vec3(0.45f, 0.8f, 1.0f));
+    auto sideBlock = std::make_shared<mpe::RigidBody>(
+        sideBlockShape,
+        0.0f,
+        mpe::Vec3(2.2f, 0.8f, 0.0f),
+        mpe::Vec3(),
+        true);
+    demo.world.addBody(sideBlock);
+    demo.boxes.push_back(sideBlock);
+
     const std::vector<mpe::Vec3> initialPositions = {
         mpe::Vec3(0.0f, 5.0f, 0.0f),
-        mpe::Vec3(0.0f, 6.6f, 0.0f),
-        mpe::Vec3(0.0f, 8.2f, 0.0f)
+        mpe::Vec3(-0.5f, 6.6f, 0.0f),
+        mpe::Vec3(0.5f, 8.2f, 0.0f)
     };
 
     for (const mpe::Vec3& position : initialPositions) {
@@ -53,6 +88,7 @@ Demo createDemo() {
             1.0f,
             position,
             mpe::Vec3(0.0f, 0.0f, 0.0f));
+        sphere->setMaterial(mpe::Material(10000.0f, 80.0f, 0.25f));
 
         demo.world.addBody(sphere);
         demo.spheres.push_back(sphere);
@@ -123,6 +159,78 @@ void updateSimulation() {
     stepSimulation(frameTime);
 }
 
+std::vector<mpe::Contact> collectDebugContacts(std::vector<mpe::BodyPair>& outPairs) {
+    const mpe::Broadphase broadphase;
+    outPairs = broadphase.computePairs(g_demo.world.getBodies());
+
+    std::vector<mpe::Contact> contacts;
+    for (const mpe::BodyPair& pair : outPairs) {
+        mpe::detectContacts(*pair.bodyA, *pair.bodyB, contacts);
+    }
+
+    return contacts;
+}
+
+void drawAABBOverlay(HDC backDc, const View& view, std::size_t& outCount) {
+    HPEN aabbPen = CreatePen(PS_DASH, 1, RGB(20, 145, 170));
+    HGDIOBJ oldPen = SelectObject(backDc, aabbPen);
+    HGDIOBJ oldBrush = SelectObject(backDc, GetStockObject(NULL_BRUSH));
+
+    outCount = 0;
+    for (const auto& body : g_demo.world.getBodies()) {
+        mpe::AABB aabb;
+        if (!body || !mpe::computeAABB(*body, aabb)) {
+            continue;
+        }
+
+        const POINT minPoint = worldToScreen(aabb.min, view);
+        const POINT maxPoint = worldToScreen(aabb.max, view);
+        Rectangle(backDc, minPoint.x, maxPoint.y, maxPoint.x, minPoint.y);
+        ++outCount;
+    }
+
+    SelectObject(backDc, oldBrush);
+    SelectObject(backDc, oldPen);
+    DeleteObject(aabbPen);
+}
+
+void drawContactOverlay(HDC backDc, const View& view, const std::vector<mpe::Contact>& contacts) {
+    HPEN normalPen = makePen(RGB(146, 43, 173), 2);
+    HBRUSH pointBrush = makeBrush(RGB(246, 233, 77));
+    HGDIOBJ oldPen = SelectObject(backDc, normalPen);
+    HGDIOBJ oldBrush = SelectObject(backDc, pointBrush);
+
+    for (const mpe::Contact& contact : contacts) {
+        const POINT point = worldToScreen(contact.point, view);
+        const POINT normalEnd =
+            worldToScreen(contact.point + contact.normal.normalized() * 0.45f, view);
+
+        MoveToEx(backDc, point.x, point.y, nullptr);
+        LineTo(backDc, normalEnd.x, normalEnd.y);
+        Ellipse(backDc, point.x - 4, point.y - 4, point.x + 4, point.y + 4);
+    }
+
+    SelectObject(backDc, oldBrush);
+    SelectObject(backDc, oldPen);
+    DeleteObject(pointBrush);
+    DeleteObject(normalPen);
+}
+
+void drawDebugOverlay(HDC backDc,
+                      const View& view,
+                      std::size_t& outAABBCount,
+                      std::size_t& outPairCount,
+                      std::size_t& outContactCount) {
+    std::vector<mpe::BodyPair> pairs;
+    const std::vector<mpe::Contact> contacts = collectDebugContacts(pairs);
+
+    drawAABBOverlay(backDc, view, outAABBCount);
+    drawContactOverlay(backDc, view, contacts);
+
+    outPairCount = pairs.size();
+    outContactCount = contacts.size();
+}
+
 void drawScene(HDC hdc, const RECT& clientRect) {
     const int width = clientRect.right - clientRect.left;
     const int height = clientRect.bottom - clientRect.top;
@@ -157,6 +265,34 @@ void drawScene(HDC hdc, const RECT& clientRect) {
     LineTo(backDc, width, static_cast<int>(view.groundScreenY));
     SelectObject(backDc, oldPen);
     DeleteObject(groundPen);
+
+    for (const auto& body : g_demo.boxes) {
+        const auto boxShape = std::static_pointer_cast<mpe::BoxShape>(body->getShape());
+        const mpe::Vec3 halfExtents = boxShape->halfExtents;
+        const mpe::Vec3 localCorners[4] = {
+            mpe::Vec3(-halfExtents.x, -halfExtents.y, 0.0f),
+            mpe::Vec3(halfExtents.x, -halfExtents.y, 0.0f),
+            mpe::Vec3(halfExtents.x, halfExtents.y, 0.0f),
+            mpe::Vec3(-halfExtents.x, halfExtents.y, 0.0f)
+        };
+
+        POINT corners[4]{};
+        for (int i = 0; i < 4; ++i) {
+            corners[i] = worldToScreen(
+                body->getPosition() + body->getOrientation().rotate(localCorners[i]),
+                view);
+        }
+
+        HBRUSH boxBrush = makeBrush(RGB(104, 117, 133));
+        HPEN boxPen = makePen(RGB(45, 55, 68), 2);
+        HGDIOBJ oldBrush = SelectObject(backDc, boxBrush);
+        oldPen = SelectObject(backDc, boxPen);
+        Polygon(backDc, corners, 4);
+        SelectObject(backDc, oldPen);
+        SelectObject(backDc, oldBrush);
+        DeleteObject(boxPen);
+        DeleteObject(boxBrush);
+    }
 
     const COLORREF fillColors[] = {
         RGB(215, 82, 72),
@@ -202,21 +338,54 @@ void drawScene(HDC hdc, const RECT& clientRect) {
         DeleteObject(sphereBrush);
     }
 
+    std::size_t debugAABBCount = 0;
+    std::size_t debugPairCount = 0;
+    std::size_t debugContactCount = 0;
+    if (g_showDebugOverlay) {
+        drawDebugOverlay(backDc, view, debugAABBCount, debugPairCount, debugContactCount);
+    }
+
     SetBkMode(backDc, TRANSPARENT);
     SetTextColor(backDc, RGB(28, 34, 36));
-    const char* title = "GdiFallingSphere  |  Press R to reset";
+    const char* title = "GdiFallingSphere  |  R reset  |  D debug overlay";
     TextOutA(backDc, 16, 16, title, static_cast<int>(std::strlen(title)));
 
     char status[128]{};
     const auto& trackedSphere = g_demo.spheres.front();
     std::snprintf(status,
                   sizeof(status),
-                  "t %.2fs   bodies %zu   first y %.2fm   first vy %.2fm/s",
+                  "t %.2fs   spheres %zu   boxes %zu   first y %.2fm   first vy %.2fm/s",
                   g_demo.simulationTime,
                   g_demo.spheres.size(),
+                  g_demo.boxes.size(),
                   trackedSphere->getPosition().y,
                   trackedSphere->getVelocity().y);
     TextOutA(backDc, 16, 42, status, static_cast<int>(std::strlen(status)));
+
+    if (g_showDebugOverlay) {
+        char debugStatus[160]{};
+        std::snprintf(debugStatus,
+                      sizeof(debugStatus),
+                      "debug: AABB %zu   current pairs %zu   current contacts %zu",
+                      debugAABBCount,
+                      debugPairCount,
+                      debugContactCount);
+        TextOutA(backDc, 16, 68, debugStatus, static_cast<int>(std::strlen(debugStatus)));
+
+        const mpe::WorldStats& stats = g_demo.world.getStats();
+        char statsStatus[224]{};
+        std::snprintf(statsStatus,
+                      sizeof(statsStatus),
+                      "last step: pairs %zu   contacts %zu   posI %zu   posC %zu   post %zu   warm %zu   cache %zu",
+                      stats.broadphasePairs,
+                      stats.contacts,
+                      stats.positionIterations,
+                      stats.positionContacts,
+                      stats.postPositionContacts,
+                      stats.warmStartedContacts,
+                      stats.cachedImpulses);
+        TextOutA(backDc, 16, 92, statsStatus, static_cast<int>(std::strlen(statsStatus)));
+    }
 
     BitBlt(hdc, 0, 0, width, height, backDc, 0, 0, SRCCOPY);
 
@@ -241,6 +410,9 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
     case WM_KEYDOWN:
         if (wParam == 'R') {
             resetDemo();
+            InvalidateRect(hwnd, nullptr, FALSE);
+        } else if (wParam == 'D') {
+            g_showDebugOverlay = !g_showDebugOverlay;
             InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;

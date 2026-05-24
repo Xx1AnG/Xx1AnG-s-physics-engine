@@ -25,12 +25,22 @@ struct View {
 Demo createDemo() {
     Demo demo;
 
+    auto groundShape = std::make_shared<mpe::PlaneShape>(mpe::Vec3(0.0f, 1.0f, 0.0f), 0.0f);
+    auto ground = std::make_shared<mpe::RigidBody>(
+        groundShape,
+        0.0f,
+        mpe::Vec3(),
+        mpe::Vec3(),
+        true);
+    demo.world.addBody(ground);
+
     auto sphereShape = std::make_shared<mpe::SphereShape>(0.5f);
     demo.sphere = std::make_shared<mpe::RigidBody>(
         sphereShape,
         1.0f,
         mpe::Vec3(0.0f, 5.0f, 0.0f),
         mpe::Vec3(0.0f, 0.0f, 0.0f));
+    demo.sphere->setMaterial(mpe::Material(10000.0f, 80.0f, 0.35f));
 
     demo.world.addBody(demo.sphere);
     return demo;

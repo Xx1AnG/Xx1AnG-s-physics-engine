@@ -65,6 +65,13 @@ struct Vec3 {
         return x * rhs.x + y * rhs.y + z * rhs.z;
     }
 
+    constexpr Vec3 cross(const Vec3& rhs) const {
+        return Vec3(
+            y * rhs.z - z * rhs.y,
+            z * rhs.x - x * rhs.z,
+            x * rhs.y - y * rhs.x);
+    }
+
     constexpr float lengthSquared() const {
         return dot(*this);
     }

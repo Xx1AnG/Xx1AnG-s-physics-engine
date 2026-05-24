@@ -1,23 +1,54 @@
 #include "mpe/Core/World.h"
 
+#include <algorithm>
+#include <cstddef>
 #include <memory>
 
+#include "mpe/Collision/Broadphase.h"
 #include "mpe/Collision/CollisionDetection.h"
-#include "mpe/Core/Shape.h"
 #include "mpe/Integration/SemiImplicitEuler.h"
+#include "mpe/Solver/ImpulseSolver.h"
 #include "mpe/Solver/PenaltySolver.h"
+#include "mpe/Solver/PositionSolver.h"
 
 namespace mpe {
 
+namespace {
+
+float clampFloat(float value, float minValue, float maxValue) {
+    return std::max(minValue, std::min(value, maxValue));
+}
+
+WorldSettings sanitizeSettings(WorldSettings settings) {
+    settings.positionIterations = std::max(0, settings.positionIterations);
+    settings.positionCorrectionPercent =
+        clampFloat(settings.positionCorrectionPercent, 0.0f, 1.0f);
+    settings.positionPenetrationSlop = std::max(0.0f, settings.positionPenetrationSlop);
+    settings.warmStartScale = clampFloat(settings.warmStartScale, 0.0f, 1.0f);
+    return settings;
+}
+
+} // namespace
+
 World::World()
-    : m_gravity(0.0f, -9.81f, 0.0f),
-      m_groundY(0.0f) {}
+    : m_settings(),
+      m_stats(),
+      m_impulseCache(std::make_unique<ContactImpulseCache>()) {}
+
+World::~World() = default;
+
+World::World(World&&) noexcept = default;
+
+World& World::operator=(World&&) noexcept = default;
 
 void World::addBody(const std::shared_ptr<RigidBody>& body) {
     m_bodies.push_back(body);
 }
 
 void World::step(float dt) {
+    m_stats = WorldStats();
+    m_impulseCache->beginFrame();
+
     for (const auto& body : m_bodies) {
         body->clearForces();
     }
@@ -25,17 +56,40 @@ void World::step(float dt) {
     applyGravity();
 
     std::vector<Contact> contacts;
-    detectContacts(contacts);
+    m_stats.broadphasePairs = detectContacts(contacts);
+    m_stats.contacts = contacts.size();
 
-    // The penalty solver converts penetration and normal velocity into a force.
-    PenaltySolver solver;
-    solver.solve(contacts);
+    // The impulse solver changes velocity immediately; the penalty solver then
+    // adds spring-damper forces to stabilize penetrations over time.
+    ImpulseSolver impulseSolver;
+    if (m_settings.warmStarting) {
+        const ImpulseSolverStats impulseStats =
+            impulseSolver.solve(contacts, *m_impulseCache, true, m_settings.warmStartScale);
+        m_stats.warmStartedContacts += impulseStats.warmStartedContacts;
+    } else {
+        impulseSolver.solve(contacts);
+    }
+
+    PenaltySolver penaltySolver;
+    penaltySolver.solve(contacts);
 
     for (const auto& body : m_bodies) {
         SemiImplicitEuler::integrate(*body, dt);
     }
 
-    correctGroundPenetration();
+    solvePositionConstraints();
+
+    std::vector<Contact> postPositionContacts;
+    detectContacts(postPositionContacts);
+    m_stats.postPositionContacts = postPositionContacts.size();
+    impulseSolver.solve(postPositionContacts);
+
+    if (m_settings.warmStarting) {
+        m_impulseCache->pruneUnused();
+    } else {
+        m_impulseCache->clear();
+    }
+    m_stats.cachedImpulses = m_impulseCache->size();
 }
 
 const std::vector<std::shared_ptr<RigidBody>>& World::getBodies() const {
@@ -43,69 +97,84 @@ const std::vector<std::shared_ptr<RigidBody>>& World::getBodies() const {
 }
 
 void World::setGravity(const Vec3& gravity) {
-    m_gravity = gravity;
+    m_settings.gravity = gravity;
 }
 
 const Vec3& World::getGravity() const {
-    return m_gravity;
+    return m_settings.gravity;
 }
 
-void World::setGroundY(float groundY) {
-    m_groundY = groundY;
+void World::setSettings(const WorldSettings& settings) {
+    m_settings = sanitizeSettings(settings);
 }
 
-float World::getGroundY() const {
-    return m_groundY;
+const WorldSettings& World::getSettings() const {
+    return m_settings;
+}
+
+const WorldStats& World::getStats() const {
+    return m_stats;
+}
+
+void World::setPositionIterations(int iterations) {
+    m_settings.positionIterations = std::max(0, iterations);
+}
+
+int World::getPositionIterations() const {
+    return m_settings.positionIterations;
+}
+
+void World::setPositionCorrectionPercent(float percent) {
+    m_settings.positionCorrectionPercent = clampFloat(percent, 0.0f, 1.0f);
+}
+
+float World::getPositionCorrectionPercent() const {
+    return m_settings.positionCorrectionPercent;
+}
+
+void World::setPositionPenetrationSlop(float slop) {
+    m_settings.positionPenetrationSlop = std::max(0.0f, slop);
+}
+
+float World::getPositionPenetrationSlop() const {
+    return m_settings.positionPenetrationSlop;
 }
 
 void World::applyGravity() {
     for (const auto& body : m_bodies) {
         if (!body->isStatic()) {
-            body->applyForce(m_gravity * body->getMass());
+            body->applyForce(m_settings.gravity * body->getMass());
         }
     }
 }
 
-void World::detectContacts(std::vector<Contact>& contacts) {
-    for (const auto& body : m_bodies) {
-        Contact contact;
-        if (detectSphereGroundContact(*body, m_groundY, contact)) {
-            contacts.push_back(contact);
-        }
+std::size_t World::detectContacts(std::vector<Contact>& contacts) const {
+    const Broadphase broadphase;
+    const std::vector<BodyPair> pairs = broadphase.computePairs(m_bodies);
+
+    for (const BodyPair& pair : pairs) {
+        mpe::detectContacts(*pair.bodyA, *pair.bodyB, contacts);
     }
 
-    for (std::size_t i = 0; i < m_bodies.size(); ++i) {
-        for (std::size_t j = i + 1; j < m_bodies.size(); ++j) {
-            Contact contact;
-            if (detectSphereSphereContact(*m_bodies[i], *m_bodies[j], contact)) {
-                contacts.push_back(contact);
-            }
-        }
-    }
+    return pairs.size();
 }
 
-void World::correctGroundPenetration() {
-    for (const auto& body : m_bodies) {
-        if (body->isStatic() || !body->getShape()) {
-            continue;
+void World::solvePositionConstraints() {
+    const PositionSolver positionSolver(
+        m_settings.positionCorrectionPercent,
+        m_settings.positionPenetrationSlop);
+
+    for (int i = 0; i < m_settings.positionIterations; ++i) {
+        std::vector<Contact> contacts;
+        detectContacts(contacts);
+
+        if (contacts.empty()) {
+            break;
         }
 
-        if (body->getShape()->getType() != ShapeType::Sphere) {
-            continue;
-        }
-
-        const auto sphere = std::static_pointer_cast<SphereShape>(body->getShape());
-        const float minCenterY = m_groundY + sphere->radius;
-        // Leave a little penetration for the penalty force to resolve, but
-        // prevent large visual sinking if parameters are changed later.
-        const float maxAllowedPenetration = 0.05f;
-        const float correctionY = minCenterY - maxAllowedPenetration;
-
-        Vec3 position = body->getPosition();
-        if (position.y < correctionY) {
-            position.y = correctionY;
-            body->setPosition(position);
-        }
+        ++m_stats.positionIterations;
+        m_stats.positionContacts += contacts.size();
+        positionSolver.solve(contacts);
     }
 }
 

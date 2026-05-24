@@ -1,9 +1,13 @@
 #pragma once
 
+#include "mpe/Math/Vec3.h"
+
 namespace mpe {
 
 enum class ShapeType {
-    Sphere
+    Sphere,
+    Plane,
+    Box
 };
 
 class Shape {
@@ -25,6 +29,30 @@ public:
         : Shape(ShapeType::Sphere), radius(radiusValue) {}
 
     float radius;
+};
+
+class PlaneShape final : public Shape {
+public:
+    PlaneShape(const Vec3& normalValue, float offsetValue)
+        : Shape(ShapeType::Plane),
+          normal(normalValue.normalized()),
+          offset(offsetValue) {
+        if (normal.lengthSquared() <= 0.0f) {
+            normal = Vec3(0.0f, 1.0f, 0.0f);
+        }
+    }
+
+    Vec3 normal;
+    float offset;
+};
+
+class BoxShape final : public Shape {
+public:
+    explicit BoxShape(const Vec3& halfExtentsValue)
+        : Shape(ShapeType::Box),
+          halfExtents(halfExtentsValue) {}
+
+    Vec3 halfExtents;
 };
 
 } // namespace mpe
