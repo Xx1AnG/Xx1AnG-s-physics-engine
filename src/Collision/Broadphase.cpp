@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <functional>
+#include <unordered_map>
 #include <vector>
 
 #include "mpe/Collision/AABB.h"
@@ -19,11 +21,6 @@ bool isPlane(const RigidBody& body) {
 Vec3 absVec3(const Vec3& value) {
     return Vec3(std::fabs(value.x), std::fabs(value.y), std::fabs(value.z));
 }
-
-struct Proxy {
-    RigidBody* body = nullptr;
-    AABB aabb;
-};
 
 } // namespace
 
@@ -69,9 +66,114 @@ bool computeAABB(const RigidBody& body, AABB& outAABB) {
 
 std::vector<BodyPair> Broadphase::computePairs(
     const std::vector<std::shared_ptr<RigidBody>>& bodies) const {
+    BroadphaseCache cache;
+    return cache.computePairs(bodies);
+}
+
+bool BroadphaseCache::PairKey::operator==(const PairKey& rhs) const {
+    return bodyA == rhs.bodyA && bodyB == rhs.bodyB;
+}
+
+std::size_t BroadphaseCache::PairKeyHash::operator()(const PairKey& key) const {
+    std::size_t seed = std::hash<const RigidBody*>{}(key.bodyA);
+    seed ^= std::hash<const RigidBody*>{}(key.bodyB) + 0x9e3779b9u + (seed << 6) + (seed >> 2);
+    return seed;
+}
+
+BroadphaseCache::PairKey BroadphaseCache::makePairKey(const RigidBody* bodyA,
+                                                      const RigidBody* bodyB) {
+    if (std::less<const RigidBody*>{}(bodyB, bodyA)) {
+        return PairKey{bodyB, bodyA};
+    }
+
+    return PairKey{bodyA, bodyB};
+}
+
+BroadphaseCache::Proxy* BroadphaseCache::findProxy(RigidBody* body) {
+    for (Proxy& proxy : m_proxies) {
+        if (proxy.body == body) {
+            return &proxy;
+        }
+    }
+
+    return nullptr;
+}
+
+void BroadphaseCache::rebuildProxyDebug() {
+    m_proxyDebug.clear();
+    m_proxyDebug.reserve(m_proxies.size());
+
+    for (const Proxy& proxy : m_proxies) {
+        m_proxyDebug.push_back(BroadphaseProxyDebug{proxy.body, proxy.aabb});
+    }
+}
+
+std::size_t BroadphaseCache::insertionSortProxies() {
+    std::size_t swaps = 0;
+
+    for (std::size_t i = 1; i < m_proxies.size(); ++i) {
+        Proxy current = m_proxies[i];
+        std::size_t j = i;
+
+        while (j > 0 && current.aabb.min.x < m_proxies[j - 1].aabb.min.x) {
+            m_proxies[j] = m_proxies[j - 1];
+            --j;
+            ++swaps;
+        }
+
+        m_proxies[j] = current;
+    }
+
+    return swaps;
+}
+
+void BroadphaseCache::updatePairLifetimes(const std::vector<BodyPair>& pairs) {
+    std::unordered_map<PairKey, std::size_t, PairKeyHash> nextLifetimes;
+    nextLifetimes.reserve(pairs.size());
+
+    m_pairInfos.clear();
+    m_pairInfos.reserve(pairs.size());
+
+    std::size_t totalLifetime = 0;
+
+    for (const BodyPair& pair : pairs) {
+        const PairKey key = makePairKey(pair.bodyA, pair.bodyB);
+        const auto oldLifetimeIt = m_pairLifetimes.find(key);
+        const bool isNewPair = oldLifetimeIt == m_pairLifetimes.end();
+        const std::size_t lifetime = isNewPair ? 1 : oldLifetimeIt->second + 1;
+
+        nextLifetimes[key] = lifetime;
+        m_pairInfos.push_back(BroadphasePairInfo{pair, lifetime, isNewPair});
+
+        if (isNewPair) {
+            ++m_stats.newPairs;
+        } else {
+            ++m_stats.persistentPairs;
+        }
+
+        m_stats.maxPairLifetime = std::max(m_stats.maxPairLifetime, lifetime);
+        totalLifetime += lifetime;
+    }
+
+    m_stats.removedPairs =
+        m_pairLifetimes.size() >= m_stats.persistentPairs
+            ? m_pairLifetimes.size() - m_stats.persistentPairs
+            : 0;
+    m_stats.averagePairLifetime =
+        pairs.empty() ? 0.0f : static_cast<float>(totalLifetime) / static_cast<float>(pairs.size());
+
+    m_pairLifetimes = std::move(nextLifetimes);
+}
+
+std::vector<BodyPair> BroadphaseCache::computePairs(
+    const std::vector<std::shared_ptr<RigidBody>>& bodies) {
     std::vector<BodyPair> pairs;
-    std::vector<Proxy> proxies;
-    proxies.reserve(bodies.size());
+    m_stats = BroadphaseStats();
+
+    const std::size_t oldProxyCount = m_proxies.size();
+    for (Proxy& proxy : m_proxies) {
+        proxy.touched = false;
+    }
 
     for (std::size_t i = 0; i < bodies.size(); ++i) {
         if (!bodies[i] || !bodies[i]->getShape()) {
@@ -92,6 +194,7 @@ std::vector<BodyPair> Broadphase::computePairs(
 
             if (isPlane(bodyA) || isPlane(bodyB)) {
                 pairs.push_back(BodyPair{&bodyA, &bodyB});
+                ++m_stats.planePairs;
             }
         }
     }
@@ -103,23 +206,42 @@ std::vector<BodyPair> Broadphase::computePairs(
 
         AABB aabb;
         if (computeAABB(*body, aabb)) {
-            proxies.push_back(Proxy{body.get(), aabb});
+            Proxy* proxy = findProxy(body.get());
+            if (proxy) {
+                proxy->aabb = aabb;
+                proxy->touched = true;
+            } else {
+                m_proxies.push_back(Proxy{body.get(), aabb, true});
+                ++m_stats.proxyInsertions;
+            }
         }
     }
 
-    std::sort(proxies.begin(), proxies.end(), [](const Proxy& lhs, const Proxy& rhs) {
-        return lhs.aabb.min.x < rhs.aabb.min.x;
-    });
+    m_proxies.erase(
+        std::remove_if(m_proxies.begin(),
+                       m_proxies.end(),
+                       [](const Proxy& proxy) {
+                           return !proxy.touched;
+                       }),
+        m_proxies.end());
+    m_stats.proxyRemovals =
+        oldProxyCount + m_stats.proxyInsertions >= m_proxies.size()
+            ? oldProxyCount + m_stats.proxyInsertions - m_proxies.size()
+            : 0;
 
-    for (std::size_t i = 0; i < proxies.size(); ++i) {
-        const Proxy& proxyA = proxies[i];
+    m_stats.sortSwaps = insertionSortProxies();
 
-        for (std::size_t j = i + 1; j < proxies.size(); ++j) {
-            const Proxy& proxyB = proxies[j];
+    for (std::size_t i = 0; i < m_proxies.size(); ++i) {
+        const Proxy& proxyA = m_proxies[i];
+
+        for (std::size_t j = i + 1; j < m_proxies.size(); ++j) {
+            const Proxy& proxyB = m_proxies[j];
 
             if (proxyB.aabb.min.x > proxyA.aabb.max.x) {
                 break;
             }
+
+            ++m_stats.finitePairChecks;
 
             RigidBody& bodyA = *proxyA.body;
             RigidBody& bodyB = *proxyB.body;
@@ -133,7 +255,32 @@ std::vector<BodyPair> Broadphase::computePairs(
         }
     }
 
+    m_stats.proxyCount = m_proxies.size();
+    m_stats.candidatePairs = pairs.size();
+    updatePairLifetimes(pairs);
+    rebuildProxyDebug();
+
     return pairs;
+}
+
+void BroadphaseCache::clear() {
+    m_proxies.clear();
+    m_proxyDebug.clear();
+    m_pairInfos.clear();
+    m_pairLifetimes.clear();
+    m_stats = BroadphaseStats();
+}
+
+const BroadphaseStats& BroadphaseCache::getStats() const {
+    return m_stats;
+}
+
+const std::vector<BroadphasePairInfo>& BroadphaseCache::getPairInfos() const {
+    return m_pairInfos;
+}
+
+const std::vector<BroadphaseProxyDebug>& BroadphaseCache::getProxiesForDebug() const {
+    return m_proxyDebug;
 }
 
 } // namespace mpe

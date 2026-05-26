@@ -16,6 +16,8 @@ struct ContactImpulse {
 };
 
 struct ImpulseSolverStats {
+    std::size_t iterations = 0;
+    std::size_t contacts = 0;
     std::size_t warmStartedContacts = 0;
 };
 
@@ -25,6 +27,7 @@ public:
     void clear();
     void pruneUnused();
     std::size_t size() const;
+    const ContactImpulse* findForDebug(const Contact& contact) const;
 
 private:
     friend class ImpulseSolver;
@@ -32,6 +35,12 @@ private:
     struct Key {
         const RigidBody* bodyA = nullptr;
         const RigidBody* bodyB = nullptr;
+        bool hasFeature = false;
+        int featureType = 0;
+        int featureA = -1;
+        int featureB = -1;
+        int featureC = -1;
+        int featureD = -1;
         int pointX = 0;
         int pointY = 0;
         int pointZ = 0;
@@ -63,10 +72,12 @@ private:
 class ImpulseSolver {
 public:
     ImpulseSolverStats solve(const std::vector<Contact>& contacts) const;
+    ImpulseSolverStats solve(const std::vector<Contact>& contacts, int iterations) const;
     ImpulseSolverStats solve(const std::vector<Contact>& contacts,
                              ContactImpulseCache& cache,
                              bool warmStart,
-                             float warmStartScale = 1.0f) const;
+                             float warmStartScale = 1.0f,
+                             int iterations = 1) const;
 };
 
 } // namespace mpe

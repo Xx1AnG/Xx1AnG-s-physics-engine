@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "mpe/Core/Contact.h"
+#include "mpe/Core/Island.h"
 #include "mpe/Core/RigidBody.h"
 #include "mpe/Core/WorldSettings.h"
 #include "mpe/Core/WorldStats.h"
@@ -12,6 +13,9 @@
 
 namespace mpe {
 
+struct BroadphasePairInfo;
+class BroadphaseCache;
+struct ContactImpulse;
 class ContactImpulseCache;
 
 class World {
@@ -35,6 +39,11 @@ public:
     void setSettings(const WorldSettings& settings);
     const WorldSettings& getSettings() const;
     const WorldStats& getStats() const;
+    const ContactImpulse* findCachedImpulseForDebug(const Contact& contact) const;
+    const std::vector<BroadphasePairInfo>& getBroadphasePairsForDebug() const;
+
+    void setVelocityIterations(int iterations);
+    int getVelocityIterations() const;
 
     void setPositionIterations(int iterations);
     int getPositionIterations() const;
@@ -47,12 +56,19 @@ public:
 
 private:
     void applyGravity();
+    std::vector<Contact> prepareActiveIslandContacts(const std::vector<Island>& islands);
+    std::size_t detectCachedContacts(std::vector<Contact>& contacts);
     std::size_t detectContacts(std::vector<Contact>& contacts) const;
+    std::vector<Contact> filterAwakeContacts(const std::vector<Contact>& contacts) const;
+    void copyBroadphaseStats();
+    void updateSleepState(const std::vector<Island>& islands, float dt);
+    void countAwakeAndSleepingBodies();
     void solvePositionConstraints();
 
     std::vector<std::shared_ptr<RigidBody>> m_bodies;
     WorldSettings m_settings;
     WorldStats m_stats;
+    std::unique_ptr<BroadphaseCache> m_broadphaseCache;
     std::unique_ptr<ContactImpulseCache> m_impulseCache;
 };
 

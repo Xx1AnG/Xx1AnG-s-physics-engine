@@ -22,6 +22,13 @@ public:
     void applyForce(const Vec3& force);
     void applyTorque(const Vec3& torque);
     void clearForces();
+    void wakeUp();
+    void sleep();
+    bool isAwake() const;
+    bool isSleeping() const;
+    float getSleepTime() const;
+    void resetSleepTime();
+    void addSleepTime(float dt);
 
     const Vec3& getPosition() const;
     void setPosition(const Vec3& position);
@@ -64,11 +71,13 @@ private:
     Vec3 m_torque;
     float m_linearDamping;
     float m_angularDamping;
+    float m_sleepTime;
     float m_mass;
     float m_invMass;
     Vec3 m_inertia;
     Vec3 m_invInertia;
     bool m_isStatic;
+    bool m_isAwake;
     std::shared_ptr<Shape> m_shape;
     Material m_material;
 };

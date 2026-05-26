@@ -8,6 +8,7 @@
 #include "mpe/Collision/Broadphase.h"
 #include "mpe/Collision/CollisionDetection.h"
 #include "mpe/Core/Contact.h"
+#include "mpe/Core/Island.h"
 #include "mpe/Core/Material.h"
 #include "mpe/Core/RigidBody.h"
 #include "mpe/Core/Shape.h"
@@ -85,6 +86,18 @@ mpe::Quat makeEulerRotation(float xRadians, float yRadians, float zRadians) {
         mpe::Quat::fromAxisAngle(mpe::Vec3(1.0f, 0.0f, 0.0f), xRadians);
     rotation.normalize();
     return rotation;
+}
+
+bool isBoxFaceFeature(int featureCode) {
+    return featureCode >= 100 && featureCode < 106;
+}
+
+bool isBoxVertexFeature(int featureCode) {
+    return featureCode >= 200 && featureCode < 208;
+}
+
+bool isBoxEdgeFeature(int featureCode) {
+    return featureCode >= 300 && featureCode < 312;
 }
 
 void testVec3() {
@@ -188,6 +201,20 @@ bool containsPair(const std::vector<mpe::BodyPair>& pairs,
     return false;
 }
 
+const mpe::BroadphasePairInfo* findPairInfo(
+    const std::vector<mpe::BroadphasePairInfo>& pairs,
+    const std::shared_ptr<mpe::RigidBody>& bodyA,
+    const std::shared_ptr<mpe::RigidBody>& bodyB) {
+    for (const mpe::BroadphasePairInfo& pairInfo : pairs) {
+        if ((pairInfo.pair.bodyA == bodyA.get() && pairInfo.pair.bodyB == bodyB.get()) ||
+            (pairInfo.pair.bodyA == bodyB.get() && pairInfo.pair.bodyB == bodyA.get())) {
+            return &pairInfo;
+        }
+    }
+
+    return nullptr;
+}
+
 void testBroadphasePairs() {
     auto plane = makePlane(mpe::Vec3(0.0f, 1.0f, 0.0f), 0.0f);
     auto sphere = makeSphere(0.5f, 1.0f, mpe::Vec3(0.0f, 0.5f, 0.0f));
@@ -215,6 +242,94 @@ void testBroadphasePairs() {
     require(!containsPair(pairs, plane, staticBox), "Broadphase rejects static-static plane pair");
 }
 
+void testBroadphaseCachePairLifetime() {
+    auto sphere = makeSphere(0.5f, 1.0f, mpe::Vec3(0.0f, 0.0f, 0.0f));
+    auto staticBox = makeBox(mpe::Vec3(0.5f, 0.5f, 0.5f), 0.0f, mpe::Vec3(), true);
+
+    const std::vector<std::shared_ptr<mpe::RigidBody>> bodies{sphere, staticBox};
+    mpe::BroadphaseCache cache;
+
+    std::vector<mpe::BodyPair> pairs = cache.computePairs(bodies);
+    require(containsPair(pairs, sphere, staticBox), "Broadphase cache finds initial pair");
+    require(cache.getStats().proxyCount == 2, "Broadphase cache proxy count");
+    require(cache.getStats().newPairs == 1, "Broadphase cache records new pair");
+    require(cache.getStats().persistentPairs == 0, "Broadphase cache first pair is not persistent");
+    require(cache.getStats().maxPairLifetime == 1, "Broadphase cache initial lifetime stat");
+
+    const mpe::BroadphasePairInfo* firstPair =
+        findPairInfo(cache.getPairInfos(), sphere, staticBox);
+    require(firstPair && firstPair->lifetime == 1, "Broadphase cache pair lifetime starts at one");
+    require(firstPair && firstPair->isNew, "Broadphase cache marks first pair as new");
+
+    pairs = cache.computePairs(bodies);
+    require(containsPair(pairs, sphere, staticBox), "Broadphase cache keeps persistent pair");
+    require(cache.getStats().newPairs == 0, "Broadphase cache does not mark persistent pair new");
+    require(cache.getStats().persistentPairs == 1, "Broadphase cache records persistent pair");
+    require(cache.getStats().maxPairLifetime == 2, "Broadphase cache increments lifetime stat");
+
+    const mpe::BroadphasePairInfo* secondPair =
+        findPairInfo(cache.getPairInfos(), sphere, staticBox);
+    require(secondPair && secondPair->lifetime == 2, "Broadphase cache increments pair lifetime");
+    require(secondPair && !secondPair->isNew, "Broadphase cache marks second pair persistent");
+
+    sphere->setPosition(mpe::Vec3(5.0f, 0.0f, 0.0f));
+    pairs = cache.computePairs(bodies);
+    require(!containsPair(pairs, sphere, staticBox), "Broadphase cache removes separated pair");
+    require(cache.getStats().removedPairs == 1, "Broadphase cache records removed pair");
+    require(cache.getPairInfos().empty(), "Broadphase cache has no active pair infos after separation");
+}
+
+void testBroadphaseCacheProxyOrder() {
+    auto right = makeSphere(0.5f, 1.0f, mpe::Vec3(2.0f, 0.0f, 0.0f));
+    auto left = makeSphere(0.5f, 1.0f, mpe::Vec3(-2.0f, 0.0f, 0.0f));
+    auto middle = makeSphere(0.5f, 1.0f, mpe::Vec3(0.0f, 0.0f, 0.0f));
+
+    const std::vector<std::shared_ptr<mpe::RigidBody>> bodies{right, left, middle};
+    mpe::BroadphaseCache cache;
+    cache.computePairs(bodies);
+
+    const std::vector<mpe::BroadphaseProxyDebug>& proxies = cache.getProxiesForDebug();
+    require(proxies.size() == 3, "Broadphase cache exposes sorted proxies");
+    require(proxies[0].body == left.get(), "Broadphase cache sorts left proxy first");
+    require(proxies[1].body == middle.get(), "Broadphase cache sorts middle proxy second");
+    require(proxies[2].body == right.get(), "Broadphase cache sorts right proxy third");
+    require(cache.getStats().sortSwaps > 0, "Broadphase cache reports insertion-sort movement");
+}
+
+void testIslandBuilderConnectsDynamicBodies() {
+    auto bodyA = makeSphere(0.5f, 1.0f, mpe::Vec3(-0.25f, 0.0f, 0.0f));
+    auto bodyB = makeSphere(0.5f, 1.0f, mpe::Vec3(0.25f, 0.0f, 0.0f));
+    auto bodyC = makeSphere(0.5f, 1.0f, mpe::Vec3(3.0f, 0.25f, 0.0f));
+    auto plane = makePlane(mpe::Vec3(0.0f, 1.0f, 0.0f), 0.0f);
+
+    mpe::Contact dynamicContact;
+    require(mpe::detectContact(*bodyA, *bodyB, dynamicContact), "Island dynamic contact detected");
+
+    mpe::Contact staticContact;
+    require(mpe::detectContact(*bodyC, *plane, staticContact), "Island static contact detected");
+
+    const std::vector<std::shared_ptr<mpe::RigidBody>> bodies{bodyA, bodyB, bodyC, plane};
+    const std::vector<mpe::Contact> contacts{dynamicContact, staticContact};
+    const std::vector<mpe::Island> islands = mpe::IslandBuilder().build(bodies, contacts);
+
+    require(islands.size() == 2, "Island builder groups dynamic graph into two islands");
+
+    bool foundPairIsland = false;
+    bool foundStaticContactIsland = false;
+    for (const mpe::Island& island : islands) {
+        if (island.bodies.size() == 2 && island.contacts.size() == 1) {
+            foundPairIsland = true;
+        }
+        if (island.bodies.size() == 1 && island.contacts.size() == 1 &&
+            island.contacts[0].bodyB == plane.get()) {
+            foundStaticContactIsland = true;
+        }
+    }
+
+    require(foundPairIsland, "Island builder connects dynamic bodies through contact");
+    require(foundStaticContactIsland, "Island builder attaches static contact to dynamic island");
+}
+
 void testSphereSphereContact() {
     auto sphereA = makeSphere(1.0f, 1.0f, mpe::Vec3(0.0f, 0.0f, 0.0f));
     auto sphereB = makeSphere(1.0f, 1.0f, mpe::Vec3(1.5f, 0.0f, 0.0f));
@@ -226,6 +341,7 @@ void testSphereSphereContact() {
     requireApprox(contact.normal.x, -1.0f, "Sphere-sphere normal x");
     requireApprox(contact.point.x, 0.75f, "Sphere-sphere contact point x");
     requireApprox(contact.penetrationDepth, 0.5f, "Sphere-sphere penetration");
+    require(contact.feature.type == mpe::ContactFeatureType::SphereSphere, "Sphere-sphere feature");
 }
 
 void testSpherePlaneContact() {
@@ -239,6 +355,7 @@ void testSpherePlaneContact() {
     requireApprox(contact.normal.y, 1.0f, "Sphere-plane normal");
     requireApprox(contact.point.y, 0.0f, "Sphere-plane contact point");
     requireApprox(contact.penetrationDepth, 0.25f, "Sphere-plane penetration");
+    require(contact.feature.type == mpe::ContactFeatureType::SpherePlane, "Sphere-plane feature");
 }
 
 void testSphereBoxContact() {
@@ -252,6 +369,67 @@ void testSphereBoxContact() {
     requireApprox(contact.normal.y, 1.0f, "Sphere-box normal");
     requireApprox(contact.point.y, 0.5f, "Sphere-box contact point");
     requireApprox(contact.penetrationDepth, 0.2f, "Sphere-box penetration");
+    require(contact.feature.type == mpe::ContactFeatureType::SphereBox, "Sphere-box feature");
+    require(isBoxFaceFeature(contact.feature.featureB), "Sphere-box top face feature");
+    require(contact.feature.featureB == 103, "Sphere-box top face feature id");
+}
+
+void testSphereBoxTopologicalFeatures() {
+    auto box = makeBox(mpe::Vec3(1.0f, 1.0f, 1.0f), 0.0f, mpe::Vec3(), true);
+
+    auto faceSphereA = makeSphere(0.5f, 1.0f, mpe::Vec3(0.0f, 1.35f, 0.0f));
+    auto faceSphereB = makeSphere(0.5f, 1.0f, mpe::Vec3(0.65f, 1.35f, 0.25f));
+    mpe::Contact faceContactA;
+    mpe::Contact faceContactB;
+    require(mpe::detectContact(*faceSphereA, *box, faceContactA), "Sphere-box face A contact detected");
+    require(mpe::detectContact(*faceSphereB, *box, faceContactB), "Sphere-box face B contact detected");
+    require(faceContactA.feature.type == mpe::ContactFeatureType::SphereBox, "Sphere-box face feature type");
+    require(isBoxFaceFeature(faceContactA.feature.featureB), "Sphere-box face feature code");
+    require(faceContactA.feature.featureB == faceContactB.feature.featureB,
+            "Sphere-box keeps same face feature while moving across face");
+
+    auto edgeSphere = makeSphere(0.5f, 1.0f, mpe::Vec3(1.22f, 1.22f, 0.0f));
+    mpe::Contact edgeContact;
+    require(mpe::detectContact(*edgeSphere, *box, edgeContact), "Sphere-box edge contact detected");
+    require(edgeContact.feature.type == mpe::ContactFeatureType::SphereBox, "Sphere-box edge feature type");
+    require(isBoxEdgeFeature(edgeContact.feature.featureB), "Sphere-box edge feature code");
+
+    auto cornerSphere = makeSphere(0.5f, 1.0f, mpe::Vec3(1.22f, 1.22f, 1.22f));
+    mpe::Contact cornerContact;
+    require(mpe::detectContact(*cornerSphere, *box, cornerContact), "Sphere-box corner contact detected");
+    require(cornerContact.feature.type == mpe::ContactFeatureType::SphereBox, "Sphere-box corner feature type");
+    require(isBoxVertexFeature(cornerContact.feature.featureB), "Sphere-box corner feature code");
+}
+
+void testSphereBoxFeatureWarmStartingCache() {
+    auto sphere = makeSphere(0.5f, 1.0f, mpe::Vec3(0.0f, 0.8f, 0.0f));
+    auto box = makeBox(mpe::Vec3(1.0f, 0.5f, 1.0f), 0.0f, mpe::Vec3(), true);
+    sphere->setVelocity(mpe::Vec3(0.0f, -1.0f, 0.0f));
+
+    mpe::Contact contact;
+    require(mpe::detectContact(*sphere, *box, contact), "Sphere-box warm start contact detected");
+
+    mpe::ContactImpulseCache cache;
+    const mpe::ImpulseSolver solver;
+
+    cache.beginFrame();
+    const mpe::ImpulseSolverStats firstStats = solver.solve({contact}, cache, true, 1.0f, 4);
+    cache.pruneUnused();
+
+    require(firstStats.warmStartedContacts == 0, "First sphere-box cache solve has no warm start");
+    require(cache.size() == 1, "Sphere-box cache stores contact feature");
+
+    mpe::Contact movedContact = contact;
+    movedContact.point.x += 0.8f;
+    movedContact.point.z -= 0.4f;
+
+    sphere->setVelocity(mpe::Vec3());
+    cache.beginFrame();
+    const mpe::ImpulseSolverStats secondStats = solver.solve({movedContact}, cache, true);
+    cache.pruneUnused();
+
+    require(secondStats.warmStartedContacts == 1, "Sphere-box face contact warm starts by topology feature");
+    require(cache.size() == 1, "Sphere-box cache keeps feature entry after point movement");
 }
 
 void testSphereRotatedBoxContact() {
@@ -289,12 +467,26 @@ void testBoxPlaneManifold() {
     require(contacts.size() == 4, "Box-plane manifold has four contacts");
 
     float weightSum = 0.0f;
+    bool seenCorners[8]{};
     for (const mpe::Contact& contact : contacts) {
         weightSum += contact.weight;
         requireApprox(contact.point.y, 0.0f, "Box-plane manifold contact point");
         requireApprox(contact.penetrationDepth, 0.1f, "Box-plane manifold penetration");
+        require(contact.feature.type == mpe::ContactFeatureType::BoxPlaneCorner, "Box-plane manifold feature");
+        require(contact.feature.featureA >= 0 && contact.feature.featureA < 8, "Box-plane corner feature range");
+        if (contact.feature.featureA >= 0 && contact.feature.featureA < 8) {
+            seenCorners[contact.feature.featureA] = true;
+        }
     }
     requireApprox(weightSum, 1.0f, "Box-plane manifold weight sum");
+
+    int seenCornerCount = 0;
+    for (bool seenCorner : seenCorners) {
+        if (seenCorner) {
+            ++seenCornerCount;
+        }
+    }
+    require(seenCornerCount == 4, "Box-plane manifold has stable corner features");
 }
 
 void testRotatedBoxPlaneContact() {
@@ -345,14 +537,88 @@ void testBoxBoxManifold() {
     require(contacts.size() >= 4, "Box-box manifold has multiple contacts");
 
     float weightSum = 0.0f;
+    bool hasVertexFeature = false;
     for (const mpe::Contact& contact : contacts) {
         weightSum += contact.weight;
         require(contact.bodyA == boxA.get(), "Box-box manifold bodyA");
         require(contact.bodyB == boxB.get(), "Box-box manifold bodyB");
         requireApprox(contact.normal.y, 1.0f, "Box-box manifold normal");
         requireApprox(contact.point.y, 0.5f, "Box-box clipped contact point");
+        require(contact.feature.type == mpe::ContactFeatureType::BoxBoxFace, "Box-box manifold face feature");
+        require(isBoxVertexFeature(contact.feature.featureA), "Box-box manifold incident vertex feature");
+        require(isBoxVertexFeature(contact.feature.featureB), "Box-box manifold reference vertex feature");
+        require(contact.feature.featureC == 1, "Box-box manifold reference body marker");
+        hasVertexFeature = hasVertexFeature || isBoxVertexFeature(contact.feature.featureA);
     }
     requireApprox(weightSum, 1.0f, "Box-box manifold weight sum");
+    require(hasVertexFeature, "Box-box manifold tracks incident vertices");
+}
+
+void testClippedBoxBoxFaceFeatures() {
+    auto boxA = makeBox(mpe::Vec3(0.5f, 0.5f, 0.5f), 1.0f, mpe::Vec3(0.25f, 0.75f, 0.0f));
+    auto boxB = makeBox(mpe::Vec3(0.5f, 0.5f, 0.5f), 0.0f, mpe::Vec3(), true);
+
+    std::vector<mpe::Contact> contacts;
+    mpe::detectContacts(*boxA, *boxB, contacts);
+
+    require(contacts.size() >= 4, "Clipped box-box manifold has multiple contacts");
+
+    bool hasVertexFeature = false;
+    bool hasEdgeFeature = false;
+    bool hasReferenceBoundaryFeature = false;
+    for (const mpe::Contact& contact : contacts) {
+        require(contact.feature.type == mpe::ContactFeatureType::BoxBoxFace, "Clipped box-box face feature");
+        require(isBoxFaceFeature(contact.feature.featureB) ||
+                isBoxVertexFeature(contact.feature.featureB) ||
+                isBoxEdgeFeature(contact.feature.featureB),
+                "Clipped box-box reference topological feature");
+        require(contact.feature.featureC == 1, "Clipped box-box reference body marker");
+        hasVertexFeature = hasVertexFeature || isBoxVertexFeature(contact.feature.featureA);
+        hasEdgeFeature = hasEdgeFeature || isBoxEdgeFeature(contact.feature.featureA);
+        hasReferenceBoundaryFeature =
+            hasReferenceBoundaryFeature ||
+            isBoxVertexFeature(contact.feature.featureB) ||
+            isBoxEdgeFeature(contact.feature.featureB);
+    }
+
+    require(hasVertexFeature, "Clipped box-box keeps surviving incident vertex features");
+    require(hasEdgeFeature, "Clipped box-box creates incident edge features");
+    require(hasReferenceBoundaryFeature, "Clipped box-box tracks reference boundary features");
+}
+
+void testBoxBoxFaceFeatureWarmStartingCache() {
+    auto boxA = makeBox(mpe::Vec3(0.5f, 0.5f, 0.5f), 1.0f, mpe::Vec3(0.0f, 0.75f, 0.0f));
+    auto boxB = makeBox(mpe::Vec3(0.5f, 0.5f, 0.5f), 0.0f, mpe::Vec3(), true);
+
+    std::vector<mpe::Contact> contacts;
+    mpe::detectContacts(*boxA, *boxB, contacts);
+    require(!contacts.empty(), "Box-box warm start contacts detected");
+
+    mpe::ContactImpulseCache cache;
+    const mpe::ImpulseSolver solver;
+
+    boxA->setVelocity(mpe::Vec3(0.0f, -2.0f, 0.0f));
+    cache.beginFrame();
+    const mpe::ImpulseSolverStats firstStats = solver.solve(contacts, cache, true, 1.0f, 4);
+    cache.pruneUnused();
+
+    require(firstStats.warmStartedContacts == 0, "First box-box cache solve has no warm start");
+    require(cache.size() == contacts.size(), "Box-box cache stores each face contact feature");
+
+    std::vector<mpe::Contact> movedContacts = contacts;
+    for (mpe::Contact& contact : movedContacts) {
+        contact.point.x += 0.2f;
+        contact.point.z -= 0.1f;
+    }
+
+    boxA->setVelocity(mpe::Vec3());
+    boxA->setAngularVelocity(mpe::Vec3());
+    cache.beginFrame();
+    const mpe::ImpulseSolverStats secondStats = solver.solve(movedContacts, cache, true);
+    cache.pruneUnused();
+
+    require(secondStats.warmStartedContacts > 0, "Box-box face contacts warm start by feature id");
+    require(cache.size() == contacts.size(), "Box-box cache keeps feature entries after point movement");
 }
 
 void testRotatedBoxBoxManifold() {
@@ -370,6 +636,7 @@ void testRotatedBoxBoxManifold() {
         weightSum += contact.weight;
         requireApprox(contact.normal.y, 1.0f, "Rotated box-box manifold normal");
         requireApprox(contact.point.y, 0.5f, "Rotated box-box clipped contact point");
+        require(contact.feature.isValid(), "Rotated box-box manifold has feature");
     }
     requireApprox(weightSum, 1.0f, "Rotated box-box manifold weight sum");
 }
@@ -398,6 +665,7 @@ void testEdgeEdgeBoxBoxManifold() {
     requireApprox(contact.normal.z, -0.8730f, "Edge-edge box-box normal z", 0.01f);
     requireApprox(contact.penetrationDepth, 0.0933f, "Edge-edge box-box penetration", 0.01f);
     requireApprox(contact.weight, 1.0f, "Edge-edge box-box weight");
+    require(contact.feature.type == mpe::ContactFeatureType::BoxBoxEdge, "Edge-edge box-box feature");
 }
 
 void testSeparatedRotatedBoxBoxContact() {
@@ -486,6 +754,20 @@ void testAngularIntegrationUsesWorldInertia() {
     requireApprox(box->getAngularVelocity().x, 1.0f / 2.5f, "Angular integration uses world inertia", 0.0001f);
 }
 
+void testSplitSemiImplicitIntegration() {
+    auto sphere = makeSphere(0.5f, 1.0f, mpe::Vec3());
+    sphere->applyForce(mpe::Vec3(10.0f, 0.0f, 0.0f));
+
+    mpe::SemiImplicitEuler::integrateVelocities(*sphere, 0.1f);
+
+    requireApprox(sphere->getVelocity().x, 1.0f, "Split integration updates velocity");
+    requireApprox(sphere->getPosition().x, 0.0f, "Split velocity integration does not move body");
+
+    mpe::SemiImplicitEuler::integratePositions(*sphere, 0.1f);
+
+    requireApprox(sphere->getPosition().x, 0.1f, "Split position integration moves body using solved velocity");
+}
+
 void testRigidBodyDampingSettings() {
     auto sphere = makeSphere(0.5f, 1.0f, mpe::Vec3());
 
@@ -501,6 +783,33 @@ void testRigidBodyDampingSettings() {
     sphere->setAngularDamping(5.0f);
     requireApprox(sphere->getLinearDamping(), 2.0f, "Linear damping stores positive values");
     requireApprox(sphere->getAngularDamping(), 5.0f, "Angular damping stores positive values");
+}
+
+void testRigidBodySleepingState() {
+    auto sphere = makeSphere(0.5f, 1.0f, mpe::Vec3());
+
+    require(sphere->isAwake(), "Dynamic body starts awake");
+    require(!sphere->isSleeping(), "Dynamic body does not start sleeping");
+
+    sphere->addSleepTime(0.25f);
+    requireApprox(sphere->getSleepTime(), 0.25f, "Sleep timer accumulates");
+
+    sphere->sleep();
+    require(sphere->isSleeping(), "Dynamic body can sleep");
+    requireApprox(sphere->getVelocity().length(), 0.0f, "Sleeping clears linear velocity");
+    requireApprox(sphere->getAngularVelocity().length(), 0.0f, "Sleeping clears angular velocity");
+    requireApprox(sphere->getSleepTime(), 0.0f, "Sleeping clears sleep timer");
+
+    sphere->wakeUp();
+    require(sphere->isAwake(), "Dynamic body can wake");
+
+    sphere->sleep();
+    sphere->setVelocity(mpe::Vec3(1.0f, 0.0f, 0.0f));
+    require(sphere->isAwake(), "Non-zero velocity wakes a sleeping body");
+
+    sphere->sleep();
+    sphere->applyForce(mpe::Vec3(1.0f, 0.0f, 0.0f));
+    require(sphere->isAwake(), "External force wakes a sleeping body");
 }
 
 void testDampingIntegration() {
@@ -591,6 +900,22 @@ void testImpulseSolverUsesRollingFriction() {
     requireApprox(sphere->getAngularVelocity().z, 7.5f, "Rolling friction reduces tangent angular velocity");
 }
 
+void testImpulseSolverIterationStats() {
+    auto sphere = makeSphere(0.5f, 1.0f, mpe::Vec3(0.0f, 0.25f, 0.0f));
+    auto plane = makePlane(mpe::Vec3(0.0f, 1.0f, 0.0f), 0.0f);
+    sphere->setVelocity(mpe::Vec3(0.0f, -1.0f, 0.0f));
+
+    mpe::Contact contact;
+    require(mpe::detectContact(*sphere, *plane, contact), "Iteration stats contact detected");
+
+    const mpe::ImpulseSolver solver;
+    const mpe::ImpulseSolverStats stats = solver.solve({contact}, 3);
+
+    require(stats.iterations == 3, "Impulse solver reports iteration count");
+    require(stats.contacts == 3, "Impulse solver reports iterated contacts");
+    requireApprox(sphere->getVelocity().y, 0.0f, "Impulse solver iterations resolve normal velocity");
+}
+
 void testImpulseSolverWarmStartingCache() {
     auto sphere = makeSphere(0.5f, 1.0f, mpe::Vec3(0.0f, 0.25f, 0.0f));
     auto plane = makePlane(mpe::Vec3(0.0f, 1.0f, 0.0f), 0.0f);
@@ -609,17 +934,46 @@ void testImpulseSolverWarmStartingCache() {
     require(firstStats.warmStartedContacts == 0, "First cache solve has no warm start");
     require(cache.size() == 1, "Impulse cache stores contact");
 
+    mpe::Contact movedContact = contact;
+    movedContact.point.x += 1.0f;
+
     sphere->setVelocity(mpe::Vec3());
     cache.beginFrame();
-    const mpe::ImpulseSolverStats secondStats = solver.solve({contact}, cache, true);
+    const mpe::ImpulseSolverStats secondStats = solver.solve({movedContact}, cache, true);
     cache.pruneUnused();
 
-    require(secondStats.warmStartedContacts == 1, "Second cache solve warm starts contact");
+    require(secondStats.warmStartedContacts == 1, "Second cache solve warm starts by feature id");
     require(cache.size() == 1, "Impulse cache keeps active contact");
 
     cache.beginFrame();
     cache.pruneUnused();
     require(cache.size() == 0, "Impulse cache prunes inactive contact");
+}
+
+void testImpulseCacheDebugLookupDoesNotMarkUsed() {
+    auto sphere = makeSphere(0.5f, 1.0f, mpe::Vec3(0.0f, 0.25f, 0.0f));
+    auto plane = makePlane(mpe::Vec3(0.0f, 1.0f, 0.0f), 0.0f);
+
+    mpe::Contact contact;
+    require(mpe::detectContact(*sphere, *plane, contact), "Debug cache contact detected");
+
+    mpe::ContactImpulseCache cache;
+    const mpe::ImpulseSolver solver;
+
+    sphere->setVelocity(mpe::Vec3(0.0f, -1.0f, 0.0f));
+    cache.beginFrame();
+    solver.solve({contact}, cache, true);
+    cache.pruneUnused();
+
+    require(cache.size() == 1, "Debug cache stores contact");
+
+    cache.beginFrame();
+    const mpe::ContactImpulse* impulse = cache.findForDebug(contact);
+    require(impulse != nullptr, "Debug cache lookup can find contact");
+    require(impulse && impulse->normalImpulse > 0.0f, "Debug cache exposes normal impulse");
+
+    cache.pruneUnused();
+    require(cache.size() == 0, "Debug cache lookup does not refresh last-used frame");
 }
 
 void testPositionSolverMovesDynamicBodyOutOfStaticBody() {
@@ -660,11 +1014,20 @@ void testWorldSettingsDefaults() {
     const mpe::WorldSettings settings;
 
     requireApprox(settings.gravity.y, -9.81f, "WorldSettings default gravity");
+    require(settings.velocityIterations == 8, "WorldSettings default velocity iterations");
     require(settings.positionIterations == 6, "WorldSettings default position iterations");
     requireApprox(settings.positionCorrectionPercent, 0.8f, "WorldSettings default correction percent");
     requireApprox(settings.positionPenetrationSlop, 0.001f, "WorldSettings default penetration slop");
     require(settings.warmStarting, "WorldSettings default warm starting");
     requireApprox(settings.warmStartScale, 0.85f, "WorldSettings default warm start scale");
+    require(settings.sleepingEnabled, "WorldSettings default sleeping enabled");
+    requireApprox(settings.sleepLinearVelocityThreshold,
+                  0.04f,
+                  "WorldSettings default linear sleep threshold");
+    requireApprox(settings.sleepAngularVelocityThreshold,
+                  0.04f,
+                  "WorldSettings default angular sleep threshold");
+    requireApprox(settings.sleepTimeThreshold, 0.5f, "WorldSettings default sleep time threshold");
 }
 
 void testWorldSetSettings() {
@@ -672,52 +1035,88 @@ void testWorldSetSettings() {
 
     mpe::WorldSettings settings;
     settings.gravity = mpe::Vec3(0.0f, -3.0f, 0.0f);
+    settings.velocityIterations = 3;
     settings.positionIterations = 4;
     settings.positionCorrectionPercent = 0.5f;
     settings.positionPenetrationSlop = 0.02f;
     settings.warmStarting = false;
     settings.warmStartScale = 0.5f;
+    settings.sleepingEnabled = false;
+    settings.sleepLinearVelocityThreshold = 0.1f;
+    settings.sleepAngularVelocityThreshold = 0.2f;
+    settings.sleepTimeThreshold = 1.5f;
     world.setSettings(settings);
 
     requireApprox(world.getSettings().gravity.y, -3.0f, "World setSettings gravity");
+    require(world.getSettings().velocityIterations == 3, "World setSettings velocity iterations");
     require(world.getSettings().positionIterations == 4, "World setSettings position iterations");
     requireApprox(world.getSettings().positionCorrectionPercent, 0.5f, "World setSettings correction percent");
     requireApprox(world.getSettings().positionPenetrationSlop, 0.02f, "World setSettings penetration slop");
     require(!world.getSettings().warmStarting, "World setSettings warm starting");
     requireApprox(world.getSettings().warmStartScale, 0.5f, "World setSettings warm start scale");
+    require(!world.getSettings().sleepingEnabled, "World setSettings sleeping enabled");
+    requireApprox(world.getSettings().sleepLinearVelocityThreshold,
+                  0.1f,
+                  "World setSettings linear sleep threshold");
+    requireApprox(world.getSettings().sleepAngularVelocityThreshold,
+                  0.2f,
+                  "World setSettings angular sleep threshold");
+    requireApprox(world.getSettings().sleepTimeThreshold,
+                  1.5f,
+                  "World setSettings sleep time threshold");
     requireApprox(world.getGravity().y, -3.0f, "World getGravity mirrors settings");
 
     settings.positionIterations = -3;
+    settings.velocityIterations = -2;
     settings.positionCorrectionPercent = 2.0f;
     settings.positionPenetrationSlop = -0.5f;
     settings.warmStartScale = 2.0f;
+    settings.sleepLinearVelocityThreshold = -0.1f;
+    settings.sleepAngularVelocityThreshold = -0.2f;
+    settings.sleepTimeThreshold = -1.0f;
     world.setSettings(settings);
 
+    require(world.getSettings().velocityIterations == 0, "World setSettings clamps velocity iterations");
     require(world.getSettings().positionIterations == 0, "World setSettings clamps iterations");
     requireApprox(world.getSettings().positionCorrectionPercent, 1.0f, "World setSettings clamps correction percent");
     requireApprox(world.getSettings().positionPenetrationSlop, 0.0f, "World setSettings clamps penetration slop");
     requireApprox(world.getSettings().warmStartScale, 1.0f, "World setSettings clamps warm start scale");
+    requireApprox(world.getSettings().sleepLinearVelocityThreshold,
+                  0.0f,
+                  "World setSettings clamps linear sleep threshold");
+    requireApprox(world.getSettings().sleepAngularVelocityThreshold,
+                  0.0f,
+                  "World setSettings clamps angular sleep threshold");
+    requireApprox(world.getSettings().sleepTimeThreshold,
+                  0.0f,
+                  "World setSettings clamps sleep time threshold");
 }
 
 void testWorldPositionSolverSettings() {
     mpe::World settings;
+    require(settings.getVelocityIterations() == 8, "World default velocity iterations");
     require(settings.getPositionIterations() == 6, "World default position iterations");
     requireApprox(settings.getPositionCorrectionPercent(), 0.8f, "World default correction percent");
     requireApprox(settings.getPositionPenetrationSlop(), 0.001f, "World default penetration slop");
 
+    settings.setVelocityIterations(-2);
     settings.setPositionIterations(-4);
     settings.setPositionCorrectionPercent(2.0f);
     settings.setPositionPenetrationSlop(-0.5f);
+    require(settings.getVelocityIterations() == 0, "World clamps negative velocity iterations");
     require(settings.getPositionIterations() == 0, "World clamps negative position iterations");
     requireApprox(settings.getPositionCorrectionPercent(), 1.0f, "World clamps high correction percent");
     requireApprox(settings.getPositionPenetrationSlop(), 0.0f, "World clamps negative penetration slop");
 
+    settings.setVelocityIterations(5);
     settings.setPositionIterations(3);
     settings.setPositionCorrectionPercent(0.25f);
     settings.setPositionPenetrationSlop(0.02f);
+    require(settings.getVelocityIterations() == 5, "World stores velocity iterations");
     require(settings.getPositionIterations() == 3, "World stores position iterations");
     requireApprox(settings.getPositionCorrectionPercent(), 0.25f, "World stores correction percent");
     requireApprox(settings.getPositionPenetrationSlop(), 0.02f, "World stores penetration slop");
+    require(settings.getSettings().velocityIterations == 5, "World settings mirror velocity iterations");
     require(settings.getSettings().positionIterations == 3, "World settings mirror position iterations");
     requireApprox(settings.getSettings().positionCorrectionPercent, 0.25f, "World settings mirror correction percent");
     requireApprox(settings.getSettings().positionPenetrationSlop, 0.02f, "World settings mirror penetration slop");
@@ -752,12 +1151,33 @@ void testWorldStats() {
     mpe::World world;
     const mpe::WorldStats& initialStats = world.getStats();
     require(initialStats.broadphasePairs == 0, "WorldStats default broadphase pairs");
+    require(initialStats.broadphaseProxies == 0, "WorldStats default broadphase proxies");
+    require(initialStats.broadphaseProxyInsertions == 0, "WorldStats default broadphase proxy insertions");
+    require(initialStats.broadphaseProxyRemovals == 0, "WorldStats default broadphase proxy removals");
+    require(initialStats.broadphaseFinitePairChecks == 0, "WorldStats default broadphase finite checks");
+    require(initialStats.broadphaseNewPairs == 0, "WorldStats default broadphase new pairs");
+    require(initialStats.broadphasePersistentPairs == 0, "WorldStats default broadphase persistent pairs");
+    require(initialStats.broadphaseRemovedPairs == 0, "WorldStats default broadphase removed pairs");
+    require(initialStats.broadphaseSortSwaps == 0, "WorldStats default broadphase sort swaps");
+    require(initialStats.broadphaseMaxPairLifetime == 0, "WorldStats default broadphase max lifetime");
+    requireApprox(initialStats.broadphaseAveragePairLifetime,
+                  0.0f,
+                  "WorldStats default broadphase average lifetime");
     require(initialStats.contacts == 0, "WorldStats default contacts");
+    require(initialStats.velocityIterations == 0, "WorldStats default velocity iterations");
+    require(initialStats.velocityContacts == 0, "WorldStats default velocity contacts");
     require(initialStats.positionIterations == 0, "WorldStats default position iterations");
     require(initialStats.positionContacts == 0, "WorldStats default position contacts");
     require(initialStats.postPositionContacts == 0, "WorldStats default post-position contacts");
     require(initialStats.warmStartedContacts == 0, "WorldStats default warm started contacts");
     require(initialStats.cachedImpulses == 0, "WorldStats default cached impulses");
+    require(initialStats.islands == 0, "WorldStats default islands");
+    require(initialStats.activeIslands == 0, "WorldStats default active islands");
+    require(initialStats.sleepingIslands == 0, "WorldStats default sleeping islands");
+    require(initialStats.awakeBodies == 0, "WorldStats default awake bodies");
+    require(initialStats.sleepingBodies == 0, "WorldStats default sleeping bodies");
+    require(initialStats.wokenBodies == 0, "WorldStats default woken bodies");
+    require(initialStats.bodiesPutToSleep == 0, "WorldStats default bodies put to sleep");
 
     world.setGravity(mpe::Vec3());
     world.setPositionIterations(4);
@@ -772,11 +1192,27 @@ void testWorldStats() {
 
     const mpe::WorldStats& stats = world.getStats();
     require(stats.broadphasePairs == 1, "WorldStats broadphase pair count");
+    require(stats.broadphaseProxies == 1, "WorldStats broadphase proxy count");
+    require(stats.broadphaseProxyInsertions == 1, "WorldStats broadphase proxy insertions");
+    require(stats.broadphaseProxyRemovals == 0, "WorldStats broadphase proxy removals");
+    require(stats.broadphaseNewPairs == 1, "WorldStats broadphase new pair count");
+    require(stats.broadphasePersistentPairs == 0, "WorldStats broadphase persistent pair count");
+    require(stats.broadphaseMaxPairLifetime == 1, "WorldStats broadphase max pair lifetime");
+    requireApprox(stats.broadphaseAveragePairLifetime,
+                  1.0f,
+                  "WorldStats broadphase average pair lifetime");
     require(stats.contacts == 1, "WorldStats initial contact count");
+    require(stats.velocityIterations == 8, "WorldStats velocity iterations used");
+    require(stats.velocityContacts == 8, "WorldStats velocity contacts processed");
     require(stats.positionIterations == 1, "WorldStats position iterations used");
     require(stats.positionContacts == 1, "WorldStats position contacts processed");
     require(stats.postPositionContacts == 0, "WorldStats post-position contact count");
     require(stats.cachedImpulses == 1, "WorldStats cached impulse count");
+    require(stats.islands == 1, "WorldStats island count");
+    require(stats.activeIslands == 1, "WorldStats active island count");
+    require(stats.sleepingIslands == 0, "WorldStats sleeping island count");
+    require(stats.awakeBodies == 1, "WorldStats awake body count");
+    require(stats.sleepingBodies == 0, "WorldStats sleeping body count");
 }
 
 void testWorldWarmStartingStats() {
@@ -799,6 +1235,135 @@ void testWorldWarmStartingStats() {
     world.step(0.0f);
     require(world.getStats().warmStartedContacts == 1, "World second step warm starts contact");
     require(world.getStats().cachedImpulses == 1, "World keeps active cached impulse");
+}
+
+void testWorldBroadphaseCacheStats() {
+    mpe::World world;
+    world.setGravity(mpe::Vec3());
+    world.setPositionIterations(0);
+
+    auto plane = makePlane(mpe::Vec3(0.0f, 1.0f, 0.0f), 0.0f);
+    auto sphere = makeSphere(0.5f, 1.0f, mpe::Vec3(0.0f, 0.25f, 0.0f));
+    world.addBody(plane);
+    world.addBody(sphere);
+
+    world.step(0.0f);
+    require(world.getStats().broadphaseNewPairs == 1, "World broadphase first step has new pair");
+    require(world.getStats().broadphasePersistentPairs == 0,
+            "World broadphase first step has no persistent pair");
+    require(world.getStats().broadphaseMaxPairLifetime == 1,
+            "World broadphase first step pair lifetime");
+
+    world.step(0.0f);
+    require(world.getStats().broadphaseNewPairs == 0, "World broadphase second step has no new pair");
+    require(world.getStats().broadphasePersistentPairs == 1,
+            "World broadphase second step has persistent pair");
+    require(world.getStats().broadphaseMaxPairLifetime == 2,
+            "World broadphase second step increments pair lifetime");
+    requireApprox(world.getStats().broadphaseAveragePairLifetime,
+                  2.0f,
+                  "World broadphase average pair lifetime");
+
+    const std::vector<mpe::BroadphasePairInfo>& pairInfos = world.getBroadphasePairsForDebug();
+    require(pairInfos.size() == 1, "World exposes broadphase pair info");
+    require(pairInfos.size() == 1 && pairInfos[0].lifetime == 2,
+            "World exposes broadphase pair lifetime");
+}
+
+void testWorldPutsQuietIslandToSleep() {
+    mpe::World world;
+    mpe::WorldSettings settings;
+    settings.gravity = mpe::Vec3();
+    settings.positionIterations = 0;
+    settings.sleepTimeThreshold = 0.05f;
+    settings.sleepLinearVelocityThreshold = 0.1f;
+    settings.sleepAngularVelocityThreshold = 0.1f;
+    world.setSettings(settings);
+
+    auto sphere = makeSphere(0.5f, 1.0f, mpe::Vec3(0.0f, 2.0f, 0.0f));
+    world.addBody(sphere);
+
+    for (int i = 0; i < 10; ++i) {
+        world.step(0.01f);
+    }
+
+    require(sphere->isSleeping(), "World puts quiet island to sleep");
+    require(world.getStats().sleepingBodies == 1, "WorldStats reports sleeping body");
+    require(world.getStats().bodiesPutToSleep <= 1, "WorldStats sleep transition count is bounded");
+
+    const float yBefore = sphere->getPosition().y;
+    world.setGravity(mpe::Vec3(0.0f, -100.0f, 0.0f));
+    world.step(0.1f);
+    requireApprox(sphere->getPosition().y, yBefore, "Sleeping body skips gravity and integration");
+}
+
+void testWorldDoesNotSleepSlidingContactIsland() {
+    mpe::World world;
+    mpe::WorldSettings settings;
+    settings.gravity = mpe::Vec3();
+    settings.positionIterations = 0;
+    settings.sleepTimeThreshold = 0.05f;
+    settings.sleepLinearVelocityThreshold = 0.1f;
+    settings.sleepAngularVelocityThreshold = 0.1f;
+    world.setSettings(settings);
+
+    auto sphere = makeSphere(0.5f, 1.0f, mpe::Vec3(0.0f, 0.49f, 0.0f));
+    auto plane = makePlane(mpe::Vec3(0.0f, 1.0f, 0.0f), 0.0f);
+    sphere->setMaterial(mpe::Material(0.0f, 0.0f, 0.0f, 0.0f, 0.0f));
+    plane->setMaterial(mpe::Material(0.0f, 0.0f, 0.0f, 0.0f, 0.0f));
+    sphere->setVelocity(mpe::Vec3(0.05f, 0.0f, 0.0f));
+    world.addBody(sphere);
+    world.addBody(plane);
+
+    for (int i = 0; i < 10; ++i) {
+        world.step(0.01f);
+    }
+
+    require(sphere->isAwake(), "World keeps sliding contact island awake");
+    require(world.getStats().sleepingBodies == 0, "WorldStats reports no sleeping sliding body");
+}
+
+void testWorldWakesSleepingIslandOnAwakeContact() {
+    mpe::World world;
+    mpe::WorldSettings settings;
+    settings.gravity = mpe::Vec3();
+    settings.positionIterations = 0;
+    settings.sleepTimeThreshold = 1.0f;
+    world.setSettings(settings);
+
+    auto sleepingSphere = makeSphere(0.5f, 1.0f, mpe::Vec3(0.0f, 0.0f, 0.0f));
+    auto movingSphere = makeSphere(0.5f, 1.0f, mpe::Vec3(-0.9f, 0.0f, 0.0f));
+    sleepingSphere->sleep();
+    movingSphere->setVelocity(mpe::Vec3(1.0f, 0.0f, 0.0f));
+
+    world.addBody(sleepingSphere);
+    world.addBody(movingSphere);
+
+    world.step(0.005f);
+
+    require(sleepingSphere->isAwake(), "Awake contact island wakes sleeping body");
+    require(world.getStats().wokenBodies == 1, "WorldStats reports woken sleeping body");
+}
+
+void testWorldFindCachedImpulseForDebug() {
+    mpe::World world;
+    world.setGravity(mpe::Vec3());
+    world.setPositionIterations(0);
+
+    auto sphere = makeSphere(0.5f, 1.0f, mpe::Vec3(0.0f, 0.25f, 0.0f));
+    auto plane = makePlane(mpe::Vec3(0.0f, 1.0f, 0.0f), 0.0f);
+    sphere->setVelocity(mpe::Vec3(0.0f, -1.0f, 0.0f));
+
+    mpe::Contact contact;
+    require(mpe::detectContact(*sphere, *plane, contact), "World debug impulse contact detected");
+
+    world.addBody(sphere);
+    world.addBody(plane);
+    world.step(0.0f);
+
+    const mpe::ContactImpulse* impulse = world.findCachedImpulseForDebug(contact);
+    require(impulse != nullptr, "World debug lookup finds cached impulse");
+    require(impulse && impulse->normalImpulse > 0.0f, "World debug lookup exposes normal impulse");
 }
 
 void testWorldSphereRestsOnPlane() {
@@ -846,9 +1411,14 @@ int main() {
     testAABBOverlap();
     testComputeAABB();
     testBroadphasePairs();
+    testBroadphaseCachePairLifetime();
+    testBroadphaseCacheProxyOrder();
+    testIslandBuilderConnectsDynamicBodies();
     testSphereSphereContact();
     testSpherePlaneContact();
     testSphereBoxContact();
+    testSphereBoxTopologicalFeatures();
+    testSphereBoxFeatureWarmStartingCache();
     testSphereRotatedBoxContact();
     testBoxPlaneContact();
     testBoxPlaneManifold();
@@ -856,6 +1426,8 @@ int main() {
     testBoxBoxContact();
     testRotatedBoxBoxContact();
     testBoxBoxManifold();
+    testClippedBoxBoxFaceFeatures();
+    testBoxBoxFaceFeatureWarmStartingCache();
     testRotatedBoxBoxManifold();
     testEdgeEdgeBoxBoxManifold();
     testSeparatedRotatedBoxBoxContact();
@@ -865,13 +1437,17 @@ int main() {
     testWorldInverseInertia();
     testAngularIntegration();
     testAngularIntegrationUsesWorldInertia();
+    testSplitSemiImplicitIntegration();
     testRigidBodyDampingSettings();
+    testRigidBodySleepingState();
     testDampingIntegration();
     testImpulseSolverUsesRestitution();
     testImpulseSolverUsesFriction();
     testImpulseSolverUsesContactPointForAngularVelocity();
     testImpulseSolverUsesRollingFriction();
+    testImpulseSolverIterationStats();
     testImpulseSolverWarmStartingCache();
+    testImpulseCacheDebugLookupDoesNotMarkUsed();
     testPositionSolverMovesDynamicBodyOutOfStaticBody();
     testPositionSolverSeparatesDynamicBodiesByInverseMass();
     testWorldSettingsDefaults();
@@ -880,6 +1456,11 @@ int main() {
     testWorldPositionSolverSettingsAffectCorrection();
     testWorldStats();
     testWorldWarmStartingStats();
+    testWorldBroadphaseCacheStats();
+    testWorldPutsQuietIslandToSleep();
+    testWorldDoesNotSleepSlidingContactIsland();
+    testWorldWakesSleepingIslandOnAwakeContact();
+    testWorldFindCachedImpulseForDebug();
     testWorldSphereRestsOnPlane();
     testWorldBoxRestsOnBox();
 

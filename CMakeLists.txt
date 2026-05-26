@@ -18,6 +18,7 @@ add_library(mpe
     src/Core/RigidBody.cpp
     src/Core/World.cpp
     src/Core/Contact.cpp
+    src/Core/Island.cpp
     src/Collision/Broadphase.cpp
     src/Collision/CollisionDetection.cpp
     src/Solver/PenaltySolver.cpp
@@ -106,6 +107,17 @@ if(WIN32)
     )
 
     target_link_libraries(GdiRotatingBox
+        PRIVATE
+            mpe
+            user32
+            gdi32
+    )
+
+    add_executable(GdiMixedShapes WIN32
+        examples/GdiMixedShapes.cpp
+    )
+
+    target_link_libraries(GdiMixedShapes
         PRIVATE
             mpe
             user32

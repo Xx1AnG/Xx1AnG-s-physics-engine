@@ -1,11 +1,14 @@
 #include "mpe/Core/RigidBody.h"
 
 #include <algorithm>
+#include <cmath>
 #include <utility>
 
 namespace mpe {
 
 namespace {
+
+constexpr float kWakeEpsilon = 0.000001f;
 
 Vec3 computeInertia(const Shape& shape, float mass) {
     if (mass <= 0.0f) {
@@ -60,17 +63,23 @@ RigidBody::RigidBody(std::shared_ptr<Shape> shape,
       m_torque(),
       m_linearDamping(0.0f),
       m_angularDamping(0.0f),
+      m_sleepTime(0.0f),
       m_mass(isStatic ? 0.0f : mass),
       m_invMass((isStatic || mass <= 0.0f) ? 0.0f : 1.0f / mass),
       m_inertia(shape ? computeInertia(*shape, (isStatic || mass <= 0.0f) ? 0.0f : mass) : Vec3()),
       m_invInertia(inverseInertia(m_inertia, isStatic || mass <= 0.0f)),
       m_isStatic(isStatic || mass <= 0.0f),
+      m_isAwake(!(isStatic || mass <= 0.0f)),
       m_shape(std::move(shape)),
       m_material(material) {}
 
 void RigidBody::applyForce(const Vec3& force) {
     if (m_isStatic) {
         return;
+    }
+
+    if (force.lengthSquared() > kWakeEpsilon) {
+        wakeUp();
     }
 
     m_force += force;
@@ -81,6 +90,10 @@ void RigidBody::applyTorque(const Vec3& torque) {
         return;
     }
 
+    if (torque.lengthSquared() > kWakeEpsilon) {
+        wakeUp();
+    }
+
     m_torque += torque;
 }
 
@@ -89,11 +102,62 @@ void RigidBody::clearForces() {
     m_torque = Vec3();
 }
 
+void RigidBody::wakeUp() {
+    if (m_isStatic) {
+        return;
+    }
+
+    if (!m_isAwake) {
+        m_sleepTime = 0.0f;
+    }
+    m_isAwake = true;
+}
+
+void RigidBody::sleep() {
+    if (m_isStatic) {
+        return;
+    }
+
+    m_isAwake = false;
+    m_sleepTime = 0.0f;
+    m_velocity = Vec3();
+    m_angularVelocity = Vec3();
+    m_force = Vec3();
+    m_torque = Vec3();
+}
+
+bool RigidBody::isAwake() const {
+    return !m_isStatic && m_isAwake;
+}
+
+bool RigidBody::isSleeping() const {
+    return !m_isStatic && !m_isAwake;
+}
+
+float RigidBody::getSleepTime() const {
+    return m_sleepTime;
+}
+
+void RigidBody::resetSleepTime() {
+    m_sleepTime = 0.0f;
+}
+
+void RigidBody::addSleepTime(float dt) {
+    if (!m_isStatic) {
+        m_sleepTime = std::max(0.0f, m_sleepTime + dt);
+    }
+}
+
 const Vec3& RigidBody::getPosition() const {
     return m_position;
 }
 
 void RigidBody::setPosition(const Vec3& position) {
+    if (!m_isStatic &&
+        (position - m_position).lengthSquared() > kWakeEpsilon) {
+        wakeUp();
+    }
+
     m_position = position;
 }
 
@@ -102,6 +166,10 @@ const Vec3& RigidBody::getVelocity() const {
 }
 
 void RigidBody::setVelocity(const Vec3& velocity) {
+    if (!m_isStatic && velocity.lengthSquared() > kWakeEpsilon) {
+        wakeUp();
+    }
+
     m_velocity = velocity;
 }
 
@@ -110,7 +178,16 @@ const Quat& RigidBody::getOrientation() const {
 }
 
 void RigidBody::setOrientation(const Quat& orientation) {
-    m_orientation = orientation.normalized();
+    const Quat normalized = orientation.normalized();
+    if (!m_isStatic &&
+        (std::abs(normalized.w - m_orientation.w) > kWakeEpsilon ||
+         std::abs(normalized.x - m_orientation.x) > kWakeEpsilon ||
+         std::abs(normalized.y - m_orientation.y) > kWakeEpsilon ||
+         std::abs(normalized.z - m_orientation.z) > kWakeEpsilon)) {
+        wakeUp();
+    }
+
+    m_orientation = normalized;
 }
 
 const Vec3& RigidBody::getAngularVelocity() const {
@@ -118,6 +195,10 @@ const Vec3& RigidBody::getAngularVelocity() const {
 }
 
 void RigidBody::setAngularVelocity(const Vec3& angularVelocity) {
+    if (!m_isStatic && angularVelocity.lengthSquared() > kWakeEpsilon) {
+        wakeUp();
+    }
+
     m_angularVelocity = angularVelocity;
 }
 

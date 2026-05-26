@@ -79,9 +79,32 @@ ctest --test-dir build -C Release --output-on-failure
 
 ### Win32 GDI Viewer Recommended On Windows
 
-On Windows, the recommended viewer is `GdiFallingSphere`. It uses the Win32 GDI
+On Windows, the recommended viewers use the Win32 GDI
 API and does not depend on OpenGL or raylib. This is the safest visual path on
 machines where raylib/OpenGL has driver or windowing issues.
+
+To visualize several moving boxes and spheres in one scene:
+
+```powershell
+cmake -S . -B build
+cmake --build build --config Release --target GdiMixedShapes
+.\build\Release\GdiMixedShapes.exe
+```
+
+`GdiMixedShapes` includes a ground plane, static box obstacles, moving spheres,
+and moving oriented boxes. Press `1`-`6` to switch between mixed,
+sphere-sphere, sphere-box, box-plane, box-box face, and box-box edge scenes.
+Press `D` to toggle AABB/contact normal/contact point debug overlay, `F` to
+toggle contact labels with penetration depth, feature ids, broadphase pair
+lifetime, and cached normal/tangent impulses (`jn`/`jt`), `V` to toggle
+velocity vectors, `S` to toggle sleeping, `[`/`]` to decrease/increase the
+global friction scale, `-`/`+` to decrease/increase the global restitution
+scale, `0` to reset those tuning scales, `Space` to pause, and `R` to reset.
+Material tuning controls recreate the current scene and `R` keeps the current
+tuning values. Sleeping dynamic bodies are drawn in muted gray. Contacts with
+penetration deeper than `0.02m` are highlighted in red as penetration warnings.
+
+To visualize the focused falling-sphere scene:
 
 ```powershell
 cmake -S . -B build
@@ -160,17 +183,24 @@ cmake -S . -B build-raylib -DMPE_BUILD_RAYLIB_EXAMPLE=ON
 Each `World::step(dt)` performs:
 
 1. Clear accumulated forces.
-2. Apply gravity to dynamic bodies.
+2. Apply gravity to awake dynamic bodies.
 3. Use broadphase candidate pairs, then detect contacts and generate contact
    manifolds for box-plane and box-box pairs.
-4. Warm-start persistent contacts with cached normal/tangent impulses from the
+4. Build dynamic contact islands, waking sleeping bodies if their island
+   contains an awake body.
+5. Apply penalty-based contact forces to one or both awake bodies.
+6. Integrate awake linear/angular velocities from gravity, penalty forces, and
+   damping.
+7. Warm-start active contacts with cached normal/tangent impulses from the
    previous frame.
-5. Apply weighted normal and friction impulses at contact points.
-6. Apply penalty-based contact forces to one or both bodies.
-7. Integrate position and velocity with semi-implicit Euler.
-8. Re-detect contacts and iteratively solve position constraints to reduce
+8. Apply weighted normal and friction impulses at contact points for the
+   configured velocity solver iteration count.
+9. Integrate awake positions and orientations with the solved velocities.
+10. Re-detect contacts and iteratively solve position constraints to reduce
    penetration for all supported contact pairs.
-9. Apply one final impulse pass to remove residual inward contact velocity.
+11. Apply one final impulse pass to remove residual inward contact velocity.
+12. Put quiet islands to sleep when their bodies stay below the configured
+    linear/angular velocity thresholds long enough.
 
 ## Shapes
 
@@ -194,9 +224,29 @@ The first broadphase layer is intentionally compact:
 - `Broadphase::computePairs()` uses a single-axis sweep-and-prune pass on
   finite shape AABBs, then performs a full AABB overlap check before
   narrowphase collision detection.
+- `BroadphaseCache` keeps finite-body proxies between frames, updates their
+  AABBs, maintains SAP order with insertion sort, and tracks pair lifetime.
+- `World` owns a `BroadphaseCache` for the main step. Internal post-integration
+  correction passes still use the stateless broadphase path so pair lifetime is
+  advanced once per simulation step.
 
 This keeps the broadphase/narrowphase boundary explicit while avoiding a full
 finite-body pair loop.
+
+## Sleeping And Islands
+
+`IslandBuilder` groups dynamic bodies connected by contacts. Static bodies are
+not island nodes, but their contacts are attached to the dynamic body's island.
+If any body in an island is awake, the whole island wakes and participates in
+solving. If every dynamic body in an island is already sleeping, the island is
+skipped by gravity, solving, and integration.
+
+After solving, `World` checks each island. If all bodies remain below the
+linear and angular sleep thresholds, and contact points also have very low
+relative velocity, for `sleepTimeThreshold` seconds, the whole island sleeps and
+velocities are zeroed. A sleeping body wakes when it is moved, given non-zero
+velocity, receives an external force, or touches an awake body in the same
+island.
 
 ## Materials
 
@@ -220,12 +270,15 @@ not rely on plane-specific clamps.
 The impulse solver can also use a small `ContactImpulseCache`. `World` owns this
 cache and warm-starts contacts by reapplying the previous frame's accumulated
 normal and tangent impulses before solving the current frame. Cache keys are
-based on body pointers plus quantized contact point and normal, which is simple
-but not as robust as future feature-id based contact matching.
+based on body pointers plus `ContactFeature` ids when available, with quantized
+contact point and normal kept as a fallback for contacts that do not yet have a
+stable feature id.
 
 `World` stores simulation-level knobs in `WorldSettings`:
 
 - `gravity` controls the acceleration applied to dynamic bodies.
+- `velocityIterations` controls how many impulse-solver passes run before
+  integration.
 - `positionIterations` controls how many correction passes run after
   integration.
 - `positionCorrectionPercent` controls how much penetration is corrected per
@@ -235,6 +288,11 @@ but not as robust as future feature-id based contact matching.
 - `warmStarting` enables cached contact impulses across frames.
 - `warmStartScale` scales cached impulses before applying them, clamped to
   `[0, 1]`.
+- `sleepingEnabled` enables island-level sleeping.
+- `sleepLinearVelocityThreshold` and `sleepAngularVelocityThreshold` define the
+  quiet velocity range.
+- `sleepTimeThreshold` defines how long an island must stay quiet before it
+  sleeps.
 
 `World::setSettings()` updates all settings at once. The older convenience
 methods such as `setGravity()` and `setPositionIterations()` are still kept and
@@ -243,12 +301,28 @@ write into the same settings object.
 `World::getStats()` returns statistics from the most recent `step()`:
 
 - `broadphasePairs`: candidate pairs from the initial broadphase pass.
+- `broadphaseProxies`: finite-body proxies active in the cached SAP.
+- `broadphaseProxyInsertions` and `broadphaseProxyRemovals`: proxy cache
+  membership changes.
+- `broadphaseNewPairs`, `broadphasePersistentPairs`, `broadphaseRemovedPairs`:
+  pair lifetime changes in the cached broadphase.
+- `broadphaseFinitePairChecks`: finite proxy overlap checks after the x-axis
+  sweep.
+- `broadphaseSortSwaps`: insertion-sort movement needed to restore SAP order.
+- `broadphaseMaxPairLifetime` and `broadphaseAveragePairLifetime`: current
+  pair lifetime summary.
 - `contacts`: contacts generated from those initial pairs.
+- `velocityIterations`: velocity solver passes that actually ran.
+- `velocityContacts`: contacts processed by the velocity solver across passes.
 - `positionIterations`: position solver passes that actually ran.
 - `positionContacts`: contacts processed during position correction.
 - `postPositionContacts`: contacts remaining after position correction.
 - `warmStartedContacts`: contacts that received a cached impulse this step.
 - `cachedImpulses`: active contact impulse cache entries after pruning.
+- `islands`, `activeIslands`, `sleepingIslands`: island counts from the current
+  step.
+- `awakeBodies`, `sleepingBodies`, `wokenBodies`, `bodiesPutToSleep`: sleep
+  state counters.
 
 ## Contact Manifolds
 
@@ -293,10 +367,14 @@ Current inertia support:
 - Sphere-plane, sphere-sphere, sphere-OBB, OBB-plane, and OBB-OBB collision are
   implemented.
 - Box contacts use orientation and can generate multiple contact points.
-- Broadphase is currently a simple single-axis SAP; it does not yet cache sorted
-  proxies across frames.
-- Warm starting uses quantized contact points/normals instead of persistent
-  feature ids, so cache matching can miss when contact points move a lot.
+- Broadphase uses a cached single-axis SAP in `World`, but it still sweeps only
+  one axis.
+- Sleeping and contact islands exist, but island solving is still a filtering
+  layer around the current global solvers, not a full per-island solver pipeline.
+- Persistent contact feature ids are implemented for the common sphere, plane,
+  and box contact paths. Sphere-box contacts use face/edge/corner topology on
+  the box side, and box-box face clipping stores topological clipped
+  vertex/edge/face feature ids for both bodies.
 - Rendering is example-only; the physics engine has no renderer abstraction yet.
 - The raylib example may be unreliable on machines with problematic OpenGL
   drivers; use `GdiFallingSphere` on Windows when that happens.
@@ -312,9 +390,9 @@ Current inertia support:
 
 ## Recommended Next Steps
 
-1. Cache broadphase proxies across frames so SAP benefits from temporal
-   coherence.
-2. Add persistent contact feature ids so warm starting can match manifold points
-   more reliably.
-3. Add sleep/island management so resting scenes cost less and behave more
-   calmly.
+1. Convert velocity and position solving to an explicit per-island loop so
+   solver ordering and future parallelism are easier to control.
+2. Add broadphase pair lifetime visualization for non-contacting candidate
+   pairs, not only contacts.
+3. Add runtime debug controls for solver parameters such as iteration count,
+   warm-start scale, and friction.

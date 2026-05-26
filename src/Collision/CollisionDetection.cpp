@@ -127,9 +127,9 @@ bool testObbAxis(const RigidBody& bodyA,
     return true;
 }
 
-std::array<Vec3, 8> boxCornersWorld(const RigidBody& boxBody, const BoxShape& box) {
+std::array<Vec3, 8> boxLocalCorners(const BoxShape& box) {
     const Vec3 half = box.halfExtents;
-    const std::array<Vec3, 8> localCorners = {
+    return {
         Vec3(-half.x, -half.y, -half.z),
         Vec3(half.x, -half.y, -half.z),
         Vec3(half.x, half.y, -half.z),
@@ -139,6 +139,17 @@ std::array<Vec3, 8> boxCornersWorld(const RigidBody& boxBody, const BoxShape& bo
         Vec3(half.x, half.y, half.z),
         Vec3(-half.x, half.y, half.z)
     };
+}
+
+int boxCornerId(const Vec3& localPoint) {
+    const int xBit = localPoint.x >= 0.0f ? 1 : 0;
+    const int yBit = localPoint.y >= 0.0f ? 1 : 0;
+    const int zBit = localPoint.z >= 0.0f ? 1 : 0;
+    return xBit + yBit * 2 + zBit * 4;
+}
+
+std::array<Vec3, 8> boxCornersWorld(const RigidBody& boxBody, const BoxShape& box) {
+    const std::array<Vec3, 8> localCorners = boxLocalCorners(box);
 
     std::array<Vec3, 8> worldCorners{};
     for (std::size_t i = 0; i < localCorners.size(); ++i) {
@@ -162,6 +173,10 @@ struct FaceInfo {
     float alignment = 0.0f;
 };
 
+int boxFaceId(const FaceInfo& face) {
+    return face.axis * 2 + (face.sign > 0.0f ? 1 : 0);
+}
+
 enum class BoxBoxAxisType {
     FaceA,
     FaceB,
@@ -183,6 +198,14 @@ struct Segment {
     Vec3 start;
     Vec3 end;
 };
+
+int boxEdgeId(int edgeAxis, const Vec3& localPointOnEdge) {
+    const int firstFixedAxis = edgeAxis == 0 ? 1 : 0;
+    const int secondFixedAxis = edgeAxis == 2 ? 1 : 2;
+    const int firstSign = component(localPointOnEdge, firstFixedAxis) >= 0.0f ? 1 : 0;
+    const int secondSign = component(localPointOnEdge, secondFixedAxis) >= 0.0f ? 1 : 0;
+    return edgeAxis * 4 + firstSign + secondSign * 2;
+}
 
 std::array<Vec3, 3> boxAxes(const RigidBody& boxBody) {
     return {
@@ -225,13 +248,219 @@ std::array<int, 2> tangentAxesForFace(int faceAxis) {
     return {0, 1};
 }
 
-std::vector<Vec3> faceVerticesWorld(const RigidBody& boxBody, const BoxShape& box, const FaceInfo& face) {
-    const std::array<int, 2> tangents = tangentAxesForFace(face.axis);
-    const float faceOffset = face.sign * halfExtentComponent(box, face.axis);
-    const float tangent0 = halfExtentComponent(box, tangents[0]);
-    const float tangent1 = halfExtentComponent(box, tangents[1]);
+constexpr int kBoxFaceFeatureBase = 100;
+constexpr int kBoxVertexFeatureBase = 200;
+constexpr int kBoxEdgeFeatureBase = 300;
 
-    std::vector<Vec3> vertices;
+int boxFaceFeatureCode(const FaceInfo& face) {
+    return kBoxFaceFeatureBase + boxFaceId(face);
+}
+
+int boxVertexFeatureCode(int cornerId) {
+    return kBoxVertexFeatureBase + cornerId;
+}
+
+int boxEdgeFeatureCode(int edgeId) {
+    return kBoxEdgeFeatureBase + edgeId;
+}
+
+int boxFeatureOnReferenceFace(const Vec3& localPoint, const BoxShape& box, const FaceInfo& face) {
+    constexpr float epsilon = 0.001f;
+    const std::array<int, 2> tangents = tangentAxesForFace(face.axis);
+    const float tangent0Limit = halfExtentComponent(box, tangents[0]);
+    const float tangent1Limit = halfExtentComponent(box, tangents[1]);
+    const bool onTangent0 =
+        std::fabs(std::fabs(component(localPoint, tangents[0])) - tangent0Limit) <= epsilon;
+    const bool onTangent1 =
+        std::fabs(std::fabs(component(localPoint, tangents[1])) - tangent1Limit) <= epsilon;
+
+    if (onTangent0 && onTangent1) {
+        return boxVertexFeatureCode(boxCornerId(localPoint));
+    }
+
+    if (onTangent0 || onTangent1) {
+        const int edgeAxis = onTangent0 ? tangents[1] : tangents[0];
+        return boxEdgeFeatureCode(boxEdgeId(edgeAxis, localPoint));
+    }
+
+    return boxFaceFeatureCode(face);
+}
+
+int boxFeatureAtClosestPoint(const Vec3& localPoint, const BoxShape& box) {
+    constexpr float epsilon = 0.001f;
+    int boundaryAxes[3]{};
+    int boundaryAxisCount = 0;
+
+    for (int axis = 0; axis < 3; ++axis) {
+        const float distanceToExtent =
+            std::fabs(std::fabs(component(localPoint, axis)) - halfExtentComponent(box, axis));
+        if (distanceToExtent <= epsilon) {
+            boundaryAxes[boundaryAxisCount] = axis;
+            ++boundaryAxisCount;
+        }
+    }
+
+    if (boundaryAxisCount >= 3) {
+        return boxVertexFeatureCode(boxCornerId(localPoint));
+    }
+
+    if (boundaryAxisCount == 2) {
+        int edgeAxis = 0;
+        for (int axis = 0; axis < 3; ++axis) {
+            if (axis != boundaryAxes[0] && axis != boundaryAxes[1]) {
+                edgeAxis = axis;
+                break;
+            }
+        }
+
+        return boxEdgeFeatureCode(boxEdgeId(edgeAxis, localPoint));
+    }
+
+    if (boundaryAxisCount == 1) {
+        const int faceAxis = boundaryAxes[0];
+        return boxFaceFeatureCode(FaceInfo{
+            faceAxis,
+            component(localPoint, faceAxis) >= 0.0f ? 1.0f : -1.0f,
+            1.0f
+        });
+    }
+
+    int nearestAxis = 0;
+    float nearestDistance =
+        halfExtentComponent(box, 0) - std::fabs(component(localPoint, 0));
+    for (int axis = 1; axis < 3; ++axis) {
+        const float distance =
+            halfExtentComponent(box, axis) - std::fabs(component(localPoint, axis));
+        if (distance < nearestDistance) {
+            nearestAxis = axis;
+            nearestDistance = distance;
+        }
+    }
+
+    return boxFaceFeatureCode(FaceInfo{
+        nearestAxis,
+        component(localPoint, nearestAxis) >= 0.0f ? 1.0f : -1.0f,
+        1.0f
+    });
+}
+
+struct BoxEdgeFeature {
+    int edgeId = -1;
+    int cornerA = -1;
+    int cornerB = -1;
+};
+
+BoxEdgeFeature boxEdgeFeatureFromCornerIds(int cornerA, int cornerB) {
+    const int diff = cornerA ^ cornerB;
+    if (cornerA < 0 || cornerB < 0 || !(diff == 1 || diff == 2 || diff == 4)) {
+        return BoxEdgeFeature{};
+    }
+
+    const int edgeAxis = diff == 1 ? 0 : (diff == 2 ? 1 : 2);
+    Vec3 localPointOnEdge;
+    for (int axis = 0; axis < 3; ++axis) {
+        if (axis == edgeAxis) {
+            continue;
+        }
+
+        const int bit = axis == 0 ? 1 : (axis == 1 ? 2 : 4);
+        localPointOnEdge = withComponent(
+            localPointOnEdge,
+            axis,
+            (cornerA & bit) != 0 ? 1.0f : -1.0f);
+    }
+
+    return BoxEdgeFeature{
+        boxEdgeId(edgeAxis, localPointOnEdge),
+        cornerA,
+        cornerB
+    };
+}
+
+struct ClipVertex {
+    Vec3 point;
+    int featureCode = -1;
+    int sourceCornerA = -1;
+    int sourceCornerB = -1;
+};
+
+std::vector<int> sourceCorners(const ClipVertex& vertex) {
+    std::vector<int> corners;
+    if (vertex.sourceCornerA >= 0) {
+        corners.push_back(vertex.sourceCornerA);
+    }
+
+    if (vertex.sourceCornerB >= 0 && vertex.sourceCornerB != vertex.sourceCornerA) {
+        corners.push_back(vertex.sourceCornerB);
+    }
+
+    return corners;
+}
+
+bool featureMatchesSourceEdge(const ClipVertex& edgeVertex, const ClipVertex& otherVertex) {
+    if (edgeVertex.sourceCornerA == edgeVertex.sourceCornerB ||
+        edgeVertex.sourceCornerA < 0 ||
+        edgeVertex.sourceCornerB < 0) {
+        return false;
+    }
+
+    return otherVertex.sourceCornerA == edgeVertex.sourceCornerA ||
+           otherVertex.sourceCornerA == edgeVertex.sourceCornerB ||
+           otherVertex.sourceCornerB == edgeVertex.sourceCornerA ||
+           otherVertex.sourceCornerB == edgeVertex.sourceCornerB;
+}
+
+BoxEdgeFeature incidentEdgeFromClipSegment(const ClipVertex& a, const ClipVertex& b) {
+    if (featureMatchesSourceEdge(a, b)) {
+        return boxEdgeFeatureFromCornerIds(a.sourceCornerA, a.sourceCornerB);
+    }
+
+    if (featureMatchesSourceEdge(b, a)) {
+        return boxEdgeFeatureFromCornerIds(b.sourceCornerA, b.sourceCornerB);
+    }
+
+    const std::vector<int> cornersA = sourceCorners(a);
+    const std::vector<int> cornersB = sourceCorners(b);
+    for (int cornerA : cornersA) {
+        for (int cornerB : cornersB) {
+            const BoxEdgeFeature edge = boxEdgeFeatureFromCornerIds(cornerA, cornerB);
+            if (edge.edgeId >= 0) {
+                return edge;
+            }
+        }
+    }
+
+    return BoxEdgeFeature{};
+}
+
+ClipVertex interpolateClipVertex(const ClipVertex& a, const ClipVertex& b, float t) {
+    const BoxEdgeFeature edge = incidentEdgeFromClipSegment(a, b);
+    ClipVertex result;
+    result.point = a.point + (b.point - a.point) * t;
+
+    if (edge.edgeId >= 0) {
+        result.featureCode = boxEdgeFeatureCode(edge.edgeId);
+        result.sourceCornerA = edge.cornerA;
+        result.sourceCornerB = edge.cornerB;
+        return result;
+    }
+
+    result.featureCode = b.featureCode;
+    result.sourceCornerA = b.sourceCornerA;
+    result.sourceCornerB = b.sourceCornerB;
+    return result;
+}
+
+std::vector<ClipVertex> faceVerticesInReferenceLocal(const RigidBody& incidentBody,
+                                                     const BoxShape& incidentBox,
+                                                     const FaceInfo& incidentFace,
+                                                     const RigidBody& referenceBody) {
+    const std::array<int, 2> tangents = tangentAxesForFace(incidentFace.axis);
+    const float faceOffset = incidentFace.sign * halfExtentComponent(incidentBox, incidentFace.axis);
+    const float tangent0 = halfExtentComponent(incidentBox, tangents[0]);
+    const float tangent1 = halfExtentComponent(incidentBox, tangents[1]);
+
+    std::vector<ClipVertex> vertices;
     vertices.reserve(4);
 
     const float signs[4][2] = {
@@ -243,35 +472,42 @@ std::vector<Vec3> faceVerticesWorld(const RigidBody& boxBody, const BoxShape& bo
 
     for (const auto& tangentSign : signs) {
         Vec3 local;
-        local = withComponent(local, face.axis, faceOffset);
+        local = withComponent(local, incidentFace.axis, faceOffset);
         local = withComponent(local, tangents[0], tangentSign[0] * tangent0);
         local = withComponent(local, tangents[1], tangentSign[1] * tangent1);
-        vertices.push_back(boxLocalToWorld(boxBody, local));
+
+        const int cornerId = boxCornerId(local);
+        vertices.push_back(ClipVertex{
+            worldToBoxLocal(referenceBody, boxLocalToWorld(incidentBody, local)),
+            boxVertexFeatureCode(cornerId),
+            cornerId,
+            cornerId
+        });
     }
 
     return vertices;
 }
 
-std::vector<Vec3> clipPolygonAgainstAxis(const std::vector<Vec3>& polygon,
-                                         int axis,
-                                         float limit,
-                                         bool keepLessOrEqual) {
-    std::vector<Vec3> clipped;
+std::vector<ClipVertex> clipPolygonAgainstAxis(const std::vector<ClipVertex>& polygon,
+                                               int axis,
+                                               float limit,
+                                               bool keepLessOrEqual) {
+    std::vector<ClipVertex> clipped;
     if (polygon.empty()) {
         return clipped;
     }
 
-    const auto distanceToPlane = [&](const Vec3& point) {
+    const auto distanceToPlane = [&](const ClipVertex& vertex) {
         return keepLessOrEqual
-            ? limit - component(point, axis)
-            : component(point, axis) - limit;
+            ? limit - component(vertex.point, axis)
+            : component(vertex.point, axis) - limit;
     };
 
-    Vec3 previous = polygon.back();
+    ClipVertex previous = polygon.back();
     float previousDistance = distanceToPlane(previous);
     bool previousInside = previousDistance >= -0.0001f;
 
-    for (const Vec3& current : polygon) {
+    for (const ClipVertex& current : polygon) {
         const float currentDistance = distanceToPlane(current);
         const bool currentInside = currentDistance >= -0.0001f;
 
@@ -279,7 +515,7 @@ std::vector<Vec3> clipPolygonAgainstAxis(const std::vector<Vec3>& polygon,
             const float denominator = previousDistance - currentDistance;
             if (std::fabs(denominator) > 0.000001f) {
                 const float t = previousDistance / denominator;
-                clipped.push_back(previous + (current - previous) * t);
+                clipped.push_back(interpolateClipVertex(previous, current, t));
             }
         }
 
@@ -321,6 +557,27 @@ Segment boxSupportEdgeAgainstNormal(const RigidBody& boxBody,
         boxLocalToWorld(boxBody, startLocal),
         boxLocalToWorld(boxBody, endLocal)
     };
+}
+
+int boxSupportEdgeIdAgainstNormal(const RigidBody& boxBody,
+                                  const BoxShape& box,
+                                  int edgeAxis,
+                                  const Vec3& normal) {
+    const std::array<Vec3, 3> axes = boxAxes(boxBody);
+    Vec3 localPointOnEdge;
+
+    for (int axis = 0; axis < 3; ++axis) {
+        if (axis == edgeAxis) {
+            continue;
+        }
+
+        const float halfExtent = halfExtentComponent(box, axis);
+        const float localCoordinate =
+            -supportExtentAgainstNormal(normal.dot(axes[static_cast<std::size_t>(axis)]), halfExtent);
+        localPointOnEdge = withComponent(localPointOnEdge, axis, localCoordinate);
+    }
+
+    return boxEdgeId(edgeAxis, localPointOnEdge);
 }
 
 void closestPointsBetweenSegments(const Segment& segmentA,
@@ -408,8 +665,10 @@ void appendBoxPlaneContacts(RigidBody& boxBody,
     const auto box = std::static_pointer_cast<BoxShape>(boxBody.getShape());
     const auto plane = std::static_pointer_cast<PlaneShape>(planeBody.getShape());
     const std::size_t firstContact = contacts.size();
+    const std::array<Vec3, 8> localCorners = boxLocalCorners(*box);
 
-    for (const Vec3& corner : boxCornersWorld(boxBody, *box)) {
+    for (const Vec3& localCorner : localCorners) {
+        const Vec3 corner = boxLocalToWorld(boxBody, localCorner);
         const float signedDistance = corner.dot(plane->normal) - plane->offset;
         if (signedDistance > 0.0001f) {
             continue;
@@ -418,6 +677,13 @@ void appendBoxPlaneContacts(RigidBody& boxBody,
         Contact contact = referenceContact;
         contact.point = corner - plane->normal * signedDistance;
         contact.penetrationDepth = std::max(0.0f, -signedDistance);
+        contact.feature = ContactFeature{
+            ContactFeatureType::BoxPlaneCorner,
+            boxCornerId(localCorner),
+            0,
+            -1,
+            -1
+        };
         addUniqueContact(contacts, contact);
     }
 
@@ -461,10 +727,8 @@ bool appendBoxBoxFaceClippedContacts(RigidBody& bodyA,
 
     const Vec3 referenceOutwardNormal = faceNormalWorld(*referenceBody, referenceFace);
     const FaceInfo incidentFace = selectFace(*incidentBody, -referenceOutwardNormal);
-    std::vector<Vec3> polygon;
-    for (const Vec3& vertex : faceVerticesWorld(*incidentBody, *incidentBox, incidentFace)) {
-        polygon.push_back(worldToBoxLocal(*referenceBody, vertex));
-    }
+    std::vector<ClipVertex> polygon =
+        faceVerticesInReferenceLocal(*incidentBody, *incidentBox, incidentFace, *referenceBody);
 
     const std::array<int, 2> tangents = tangentAxesForFace(referenceFace.axis);
     for (const int tangentAxis : tangents) {
@@ -480,7 +744,8 @@ bool appendBoxBoxFaceClippedContacts(RigidBody& bodyA,
     const float referenceFaceOffset =
         referenceFace.sign * halfExtentComponent(*referenceBox, referenceFace.axis);
 
-    for (const Vec3& localPoint : polygon) {
+    for (const ClipVertex& clippedVertex : polygon) {
+        const Vec3& localPoint = clippedVertex.point;
         const float signedDepth =
             halfExtentComponent(*referenceBox, referenceFace.axis) -
             referenceFace.sign * component(localPoint, referenceFace.axis);
@@ -493,6 +758,19 @@ bool appendBoxBoxFaceClippedContacts(RigidBody& bodyA,
             withComponent(localPoint, referenceFace.axis, referenceFaceOffset);
         contact.point = boxLocalToWorld(*referenceBody, projectedLocalPoint);
         contact.penetrationDepth = std::max(0.0f, signedDepth);
+        const int referenceFeature =
+            boxFeatureOnReferenceFace(projectedLocalPoint, *referenceBox, referenceFace);
+        const int incidentFeature =
+            clippedVertex.featureCode >= 0
+                ? clippedVertex.featureCode
+                : boxFaceFeatureCode(incidentFace);
+        contact.feature = ContactFeature{
+            ContactFeatureType::BoxBoxFace,
+            referenceBody == &bodyA ? referenceFeature : incidentFeature,
+            referenceBody == &bodyA ? incidentFeature : referenceFeature,
+            referenceBody == &bodyA ? 0 : 1,
+            boxFaceId(incidentFace)
+        };
         addUniqueContact(contacts, contact);
     }
 
@@ -519,6 +797,10 @@ bool appendBoxBoxEdgeEdgeContact(RigidBody& bodyA,
         boxSupportEdgeAgainstNormal(bodyA, *boxA, axisInfo.axisA, referenceContact.normal);
     const Segment edgeB =
         boxSupportEdgeAgainstNormal(bodyB, *boxB, axisInfo.axisB, -referenceContact.normal);
+    const int edgeIdA =
+        boxSupportEdgeIdAgainstNormal(bodyA, *boxA, axisInfo.axisA, referenceContact.normal);
+    const int edgeIdB =
+        boxSupportEdgeIdAgainstNormal(bodyB, *boxB, axisInfo.axisB, -referenceContact.normal);
 
     Vec3 pointA;
     Vec3 pointB;
@@ -527,6 +809,13 @@ bool appendBoxBoxEdgeEdgeContact(RigidBody& bodyA,
     Contact contact = referenceContact;
     contact.point = (pointA + pointB) * 0.5f;
     contact.weight = 1.0f;
+    contact.feature = ContactFeature{
+        ContactFeatureType::BoxBoxEdge,
+        edgeIdA,
+        edgeIdB,
+        -1,
+        -1
+    };
     contacts.push_back(contact);
     return true;
 }
@@ -548,23 +837,42 @@ void appendBoxBoxContacts(RigidBody& bodyA,
     const auto boxB = std::static_pointer_cast<BoxShape>(bodyB.getShape());
     const std::size_t firstContact = contacts.size();
 
-    for (const Vec3& corner : boxCornersWorld(bodyA, *boxA)) {
+    const std::array<Vec3, 8> localCornersA = boxLocalCorners(*boxA);
+    const std::array<Vec3, 8> localCornersB = boxLocalCorners(*boxB);
+
+    for (const Vec3& localCorner : localCornersA) {
+        const Vec3 corner = boxLocalToWorld(bodyA, localCorner);
         if (!pointInsideBox(corner, bodyB, *boxB)) {
             continue;
         }
 
         Contact contact = referenceContact;
         contact.point = corner;
+        contact.feature = ContactFeature{
+            ContactFeatureType::BoxBoxCorner,
+            boxCornerId(localCorner),
+            -1,
+            0,
+            -1
+        };
         addUniqueContact(contacts, contact);
     }
 
-    for (const Vec3& corner : boxCornersWorld(bodyB, *boxB)) {
+    for (const Vec3& localCorner : localCornersB) {
+        const Vec3 corner = boxLocalToWorld(bodyB, localCorner);
         if (!pointInsideBox(corner, bodyA, *boxA)) {
             continue;
         }
 
         Contact contact = referenceContact;
         contact.point = corner;
+        contact.feature = ContactFeature{
+            ContactFeatureType::BoxBoxCorner,
+            -1,
+            boxCornerId(localCorner),
+            1,
+            -1
+        };
         addUniqueContact(contacts, contact);
     }
 
@@ -784,6 +1092,7 @@ bool detectSphereSphereContact(RigidBody& bodyA, RigidBody& bodyB, Contact& outC
         0.5f;
     outContact.normal = normal;
     outContact.penetrationDepth = radiusSum - distance;
+    outContact.feature = ContactFeature{ContactFeatureType::SphereSphere, 0, 0, -1, -1};
     return true;
 }
 
@@ -810,6 +1119,7 @@ bool detectSpherePlaneContact(RigidBody& sphereBody, RigidBody& planeBody, Conta
     outContact.point = sphereBody.getPosition() - plane->normal * signedDistance;
     outContact.normal = plane->normal;
     outContact.penetrationDepth = sphere->radius - signedDistance;
+    outContact.feature = ContactFeature{ContactFeatureType::SpherePlane, 0, 0, -1, -1};
     return true;
 }
 
@@ -848,6 +1158,13 @@ bool detectSphereBoxContact(RigidBody& sphereBody, RigidBody& boxBody, Contact& 
         outContact.point = closestPoint;
         outContact.normal = delta / distance;
         outContact.penetrationDepth = sphere->radius - distance;
+        outContact.feature = ContactFeature{
+            ContactFeatureType::SphereBox,
+            0,
+            boxFeatureAtClosestPoint(closestLocalPoint, *box),
+            -1,
+            -1
+        };
         return true;
     }
 
@@ -881,6 +1198,13 @@ bool detectSphereBoxContact(RigidBody& sphereBody, RigidBody& boxBody, Contact& 
     outContact.point = boxLocalToWorld(boxBody, contactLocalPoint);
     outContact.normal = normal;
     outContact.penetrationDepth = sphere->radius + nearestFaceDistance;
+    outContact.feature = ContactFeature{
+        ContactFeatureType::SphereBox,
+        0,
+        boxFeatureAtClosestPoint(contactLocalPoint, *box),
+        -1,
+        -1
+    };
     return true;
 }
 
@@ -910,6 +1234,7 @@ bool detectBoxPlaneContact(RigidBody& boxBody, RigidBody& planeBody, Contact& ou
     outContact.point = supportPoint - plane->normal * supportSignedDistance;
     outContact.normal = plane->normal;
     outContact.penetrationDepth = supportRadius - signedDistance;
+    outContact.feature = ContactFeature{ContactFeatureType::BoxPlaneCorner, -1, 0, -1, -1};
     return true;
 }
 

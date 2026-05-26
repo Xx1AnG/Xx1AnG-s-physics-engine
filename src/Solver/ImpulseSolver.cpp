@@ -135,6 +135,12 @@ void applyRollingFriction(RigidBody& bodyA,
 bool ContactImpulseCache::Key::operator==(const Key& rhs) const {
     return bodyA == rhs.bodyA &&
            bodyB == rhs.bodyB &&
+           hasFeature == rhs.hasFeature &&
+           featureType == rhs.featureType &&
+           featureA == rhs.featureA &&
+           featureB == rhs.featureB &&
+           featureC == rhs.featureC &&
+           featureD == rhs.featureD &&
            pointX == rhs.pointX &&
            pointY == rhs.pointY &&
            pointZ == rhs.pointZ &&
@@ -146,6 +152,12 @@ bool ContactImpulseCache::Key::operator==(const Key& rhs) const {
 std::size_t ContactImpulseCache::KeyHash::operator()(const Key& key) const {
     std::size_t seed = std::hash<const RigidBody*>{}(key.bodyA);
     hashCombine(seed, std::hash<const RigidBody*>{}(key.bodyB));
+    hashCombine(seed, std::hash<bool>{}(key.hasFeature));
+    hashCombine(seed, std::hash<int>{}(key.featureType));
+    hashCombine(seed, std::hash<int>{}(key.featureA));
+    hashCombine(seed, std::hash<int>{}(key.featureB));
+    hashCombine(seed, std::hash<int>{}(key.featureC));
+    hashCombine(seed, std::hash<int>{}(key.featureD));
     hashCombine(seed, std::hash<int>{}(key.pointX));
     hashCombine(seed, std::hash<int>{}(key.pointY));
     hashCombine(seed, std::hash<int>{}(key.pointZ));
@@ -177,10 +189,38 @@ std::size_t ContactImpulseCache::size() const {
     return m_entries.size();
 }
 
+const ContactImpulse* ContactImpulseCache::findForDebug(const Contact& contact) const {
+    const auto it = m_entries.find(makeKey(contact));
+    if (it == m_entries.end()) {
+        return nullptr;
+    }
+
+    return &it->second.impulse;
+}
+
 ContactImpulseCache::Key ContactImpulseCache::makeKey(const Contact& contact) {
+    if (contact.feature.isValid()) {
+        return Key{
+            contact.bodyA,
+            contact.bodyB,
+            true,
+            static_cast<int>(contact.feature.type),
+            contact.feature.featureA,
+            contact.feature.featureB,
+            contact.feature.featureC,
+            contact.feature.featureD
+        };
+    }
+
     return Key{
         contact.bodyA,
         contact.bodyB,
+        false,
+        static_cast<int>(ContactFeatureType::None),
+        -1,
+        -1,
+        -1,
+        -1,
         quantize(contact.point.x, kContactPointQuantization),
         quantize(contact.point.y, kContactPointQuantization),
         quantize(contact.point.z, kContactPointQuantization),
@@ -207,66 +247,81 @@ ContactImpulse& ContactImpulseCache::getOrCreate(const Contact& contact) {
 }
 
 ImpulseSolverStats ImpulseSolver::solve(const std::vector<Contact>& contacts) const {
+    return solve(contacts, 1);
+}
+
+ImpulseSolverStats ImpulseSolver::solve(const std::vector<Contact>& contacts, int iterations) const {
     ImpulseSolverStats stats;
+    const int clampedIterations = std::max(0, iterations);
+    if (contacts.empty() || clampedIterations == 0) {
+        return stats;
+    }
 
-    for (const Contact& contact : contacts) {
-        if (!contact.bodyA) {
-            continue;
+    stats.iterations = static_cast<std::size_t>(clampedIterations);
+    stats.contacts = contacts.size() * stats.iterations;
+
+    for (int iteration = 0; iteration < clampedIterations; ++iteration) {
+        for (const Contact& contact : contacts) {
+            if (!contact.bodyA) {
+                continue;
+            }
+
+            RigidBody* bodyA = contact.bodyA;
+            RigidBody* bodyB = contact.bodyB;
+
+            if (iteration == 0) {
+                applyRollingFriction(
+                    *bodyA,
+                    bodyB,
+                    contact.normal,
+                    combinedRollingFriction(*bodyA, bodyB),
+                    contact.weight);
+            }
+
+            const float normalDenominator =
+                effectiveMassDenominator(*bodyA, bodyB, contact.point, contact.normal);
+
+            if (normalDenominator <= 0.000001f) {
+                continue;
+            }
+
+            const Vec3 velocityA = velocityAtPoint(*bodyA, contact.point);
+            const Vec3 velocityB = bodyB ? velocityAtPoint(*bodyB, contact.point) : Vec3();
+            const float normalVelocity = (velocityA - velocityB).dot(contact.normal);
+
+            if (normalVelocity >= 0.0f) {
+                continue;
+            }
+
+            const float restitution = combinedRestitution(*bodyA, bodyB);
+            const float impulseMagnitude =
+                (-(1.0f + restitution) * normalVelocity / normalDenominator) * contact.weight;
+            applyImpulseAtPoint(*bodyA, bodyB, contact.normal * impulseMagnitude, contact.point);
+
+            const Vec3 updatedVelocityA = velocityAtPoint(*bodyA, contact.point);
+            const Vec3 updatedVelocityB = bodyB ? velocityAtPoint(*bodyB, contact.point) : Vec3();
+            const Vec3 relativeVelocity = updatedVelocityA - updatedVelocityB;
+            const Vec3 tangentVelocity =
+                relativeVelocity - contact.normal * relativeVelocity.dot(contact.normal);
+
+            if (tangentVelocity.lengthSquared() <= 0.000001f) {
+                continue;
+            }
+
+            const Vec3 tangent = tangentVelocity.normalized();
+            const float tangentDenominator =
+                effectiveMassDenominator(*bodyA, bodyB, contact.point, tangent);
+            if (tangentDenominator <= 0.000001f) {
+                continue;
+            }
+
+            const float tangentImpulseMagnitude = -relativeVelocity.dot(tangent) / tangentDenominator;
+            const float maxFrictionImpulse = combinedFriction(*bodyA, bodyB) * impulseMagnitude;
+            const float clampedTangentImpulse =
+                std::max(-maxFrictionImpulse, std::min(tangentImpulseMagnitude, maxFrictionImpulse));
+
+            applyImpulseAtPoint(*bodyA, bodyB, tangent * clampedTangentImpulse, contact.point);
         }
-
-        RigidBody* bodyA = contact.bodyA;
-        RigidBody* bodyB = contact.bodyB;
-
-        applyRollingFriction(
-            *bodyA,
-            bodyB,
-            contact.normal,
-            combinedRollingFriction(*bodyA, bodyB),
-            contact.weight);
-
-        const float normalDenominator =
-            effectiveMassDenominator(*bodyA, bodyB, contact.point, contact.normal);
-
-        if (normalDenominator <= 0.000001f) {
-            continue;
-        }
-
-        const Vec3 velocityA = velocityAtPoint(*bodyA, contact.point);
-        const Vec3 velocityB = bodyB ? velocityAtPoint(*bodyB, contact.point) : Vec3();
-        const float normalVelocity = (velocityA - velocityB).dot(contact.normal);
-
-        if (normalVelocity >= 0.0f) {
-            continue;
-        }
-
-        const float restitution = combinedRestitution(*bodyA, bodyB);
-        const float impulseMagnitude =
-            (-(1.0f + restitution) * normalVelocity / normalDenominator) * contact.weight;
-        applyImpulseAtPoint(*bodyA, bodyB, contact.normal * impulseMagnitude, contact.point);
-
-        const Vec3 updatedVelocityA = velocityAtPoint(*bodyA, contact.point);
-        const Vec3 updatedVelocityB = bodyB ? velocityAtPoint(*bodyB, contact.point) : Vec3();
-        const Vec3 relativeVelocity = updatedVelocityA - updatedVelocityB;
-        const Vec3 tangentVelocity =
-            relativeVelocity - contact.normal * relativeVelocity.dot(contact.normal);
-
-        if (tangentVelocity.lengthSquared() <= 0.000001f) {
-            continue;
-        }
-
-        const Vec3 tangent = tangentVelocity.normalized();
-        const float tangentDenominator =
-            effectiveMassDenominator(*bodyA, bodyB, contact.point, tangent);
-        if (tangentDenominator <= 0.000001f) {
-            continue;
-        }
-
-        const float tangentImpulseMagnitude = -relativeVelocity.dot(tangent) / tangentDenominator;
-        const float maxFrictionImpulse = combinedFriction(*bodyA, bodyB) * impulseMagnitude;
-        const float clampedTangentImpulse =
-            std::max(-maxFrictionImpulse, std::min(tangentImpulseMagnitude, maxFrictionImpulse));
-
-        applyImpulseAtPoint(*bodyA, bodyB, tangent * clampedTangentImpulse, contact.point);
     }
 
     return stats;
@@ -275,10 +330,18 @@ ImpulseSolverStats ImpulseSolver::solve(const std::vector<Contact>& contacts) co
 ImpulseSolverStats ImpulseSolver::solve(const std::vector<Contact>& contacts,
                                         ContactImpulseCache& cache,
                                         bool warmStart,
-                                        float warmStartScale) const {
+                                        float warmStartScale,
+                                        int iterations) const {
     ImpulseSolverStats stats;
     ContactImpulseCache* cachePtr = &cache;
     const float clampedWarmStartScale = std::max(0.0f, std::min(warmStartScale, 1.0f));
+    const int clampedIterations = std::max(0, iterations);
+    if (contacts.empty() || clampedIterations == 0) {
+        return stats;
+    }
+
+    stats.iterations = static_cast<std::size_t>(clampedIterations);
+    stats.contacts = contacts.size() * stats.iterations;
 
     if (warmStart) {
         for (const Contact& contact : contacts) {
@@ -311,90 +374,94 @@ ImpulseSolverStats ImpulseSolver::solve(const std::vector<Contact>& contacts,
         }
     }
 
-    for (const Contact& contact : contacts) {
-        if (!contact.bodyA) {
-            continue;
-        }
-
-        RigidBody* bodyA = contact.bodyA;
-        RigidBody* bodyB = contact.bodyB;
-        ContactImpulse* cachedImpulse = cachePtr ? &cachePtr->getOrCreate(contact) : nullptr;
-
-        applyRollingFriction(
-            *bodyA,
-            bodyB,
-            contact.normal,
-            combinedRollingFriction(*bodyA, bodyB),
-            contact.weight);
-
-        const float normalDenominator =
-            effectiveMassDenominator(*bodyA, bodyB, contact.point, contact.normal);
-
-        if (normalDenominator <= 0.000001f) {
-            continue;
-        }
-
-        const Vec3 velocityA = velocityAtPoint(*bodyA, contact.point);
-        const Vec3 velocityB = bodyB ? velocityAtPoint(*bodyB, contact.point) : Vec3();
-        const float normalVelocity = (velocityA - velocityB).dot(contact.normal);
-
-        const float restitution = combinedRestitution(*bodyA, bodyB);
-        float impulseMagnitude =
-            (-(1.0f + restitution) * normalVelocity / normalDenominator) * contact.weight;
-
-        if (cachedImpulse) {
-            const float previousNormalImpulse = cachedImpulse->normalImpulse;
-            cachedImpulse->normalImpulse =
-                std::max(previousNormalImpulse + impulseMagnitude, 0.0f);
-            impulseMagnitude = cachedImpulse->normalImpulse - previousNormalImpulse;
-        } else if (normalVelocity >= 0.0f) {
-            continue;
-        }
-
-        applyImpulseAtPoint(*bodyA, bodyB, contact.normal * impulseMagnitude, contact.point);
-
-        const Vec3 updatedVelocityA = velocityAtPoint(*bodyA, contact.point);
-        const Vec3 updatedVelocityB = bodyB ? velocityAtPoint(*bodyB, contact.point) : Vec3();
-        const Vec3 relativeVelocity = updatedVelocityA - updatedVelocityB;
-        const Vec3 tangentVelocity =
-            relativeVelocity - contact.normal * relativeVelocity.dot(contact.normal);
-
-        if (tangentVelocity.lengthSquared() <= 0.000001f) {
-            continue;
-        }
-
-        const Vec3 tangent = tangentVelocity.normalized();
-        const float tangentDenominator =
-            effectiveMassDenominator(*bodyA, bodyB, contact.point, tangent);
-        if (tangentDenominator <= 0.000001f) {
-            continue;
-        }
-
-        const float tangentImpulseMagnitude = -relativeVelocity.dot(tangent) / tangentDenominator;
-        float clampedTangentImpulse = tangentImpulseMagnitude;
-
-        if (cachedImpulse) {
-            if (cachedImpulse->tangent.lengthSquared() > 0.000001f &&
-                cachedImpulse->tangent.dot(tangent) < 0.95f) {
-                cachedImpulse->tangentImpulse = 0.0f;
+    for (int iteration = 0; iteration < clampedIterations; ++iteration) {
+        for (const Contact& contact : contacts) {
+            if (!contact.bodyA) {
+                continue;
             }
 
-            const float maxFrictionImpulse =
-                combinedFriction(*bodyA, bodyB) * cachedImpulse->normalImpulse;
-            const float previousTangentImpulse = cachedImpulse->tangentImpulse;
-            cachedImpulse->tangentImpulse =
-                std::max(-maxFrictionImpulse,
-                         std::min(previousTangentImpulse + tangentImpulseMagnitude,
-                                  maxFrictionImpulse));
-            cachedImpulse->tangent = tangent;
-            clampedTangentImpulse = cachedImpulse->tangentImpulse - previousTangentImpulse;
-        } else {
-            const float maxFrictionImpulse = combinedFriction(*bodyA, bodyB) * impulseMagnitude;
-            clampedTangentImpulse =
-                std::max(-maxFrictionImpulse, std::min(tangentImpulseMagnitude, maxFrictionImpulse));
-        }
+            RigidBody* bodyA = contact.bodyA;
+            RigidBody* bodyB = contact.bodyB;
+            ContactImpulse* cachedImpulse = cachePtr ? &cachePtr->getOrCreate(contact) : nullptr;
 
-        applyImpulseAtPoint(*bodyA, bodyB, tangent * clampedTangentImpulse, contact.point);
+            if (iteration == 0) {
+                applyRollingFriction(
+                    *bodyA,
+                    bodyB,
+                    contact.normal,
+                    combinedRollingFriction(*bodyA, bodyB),
+                    contact.weight);
+            }
+
+            const float normalDenominator =
+                effectiveMassDenominator(*bodyA, bodyB, contact.point, contact.normal);
+
+            if (normalDenominator <= 0.000001f) {
+                continue;
+            }
+
+            const Vec3 velocityA = velocityAtPoint(*bodyA, contact.point);
+            const Vec3 velocityB = bodyB ? velocityAtPoint(*bodyB, contact.point) : Vec3();
+            const float normalVelocity = (velocityA - velocityB).dot(contact.normal);
+
+            const float restitution = combinedRestitution(*bodyA, bodyB);
+            float impulseMagnitude =
+                (-(1.0f + restitution) * normalVelocity / normalDenominator) * contact.weight;
+
+            if (cachedImpulse) {
+                const float previousNormalImpulse = cachedImpulse->normalImpulse;
+                cachedImpulse->normalImpulse =
+                    std::max(previousNormalImpulse + impulseMagnitude, 0.0f);
+                impulseMagnitude = cachedImpulse->normalImpulse - previousNormalImpulse;
+            } else if (normalVelocity >= 0.0f) {
+                continue;
+            }
+
+            applyImpulseAtPoint(*bodyA, bodyB, contact.normal * impulseMagnitude, contact.point);
+
+            const Vec3 updatedVelocityA = velocityAtPoint(*bodyA, contact.point);
+            const Vec3 updatedVelocityB = bodyB ? velocityAtPoint(*bodyB, contact.point) : Vec3();
+            const Vec3 relativeVelocity = updatedVelocityA - updatedVelocityB;
+            const Vec3 tangentVelocity =
+                relativeVelocity - contact.normal * relativeVelocity.dot(contact.normal);
+
+            if (tangentVelocity.lengthSquared() <= 0.000001f) {
+                continue;
+            }
+
+            const Vec3 tangent = tangentVelocity.normalized();
+            const float tangentDenominator =
+                effectiveMassDenominator(*bodyA, bodyB, contact.point, tangent);
+            if (tangentDenominator <= 0.000001f) {
+                continue;
+            }
+
+            const float tangentImpulseMagnitude = -relativeVelocity.dot(tangent) / tangentDenominator;
+            float clampedTangentImpulse = tangentImpulseMagnitude;
+
+            if (cachedImpulse) {
+                if (cachedImpulse->tangent.lengthSquared() > 0.000001f &&
+                    cachedImpulse->tangent.dot(tangent) < 0.95f) {
+                    cachedImpulse->tangentImpulse = 0.0f;
+                }
+
+                const float maxFrictionImpulse =
+                    combinedFriction(*bodyA, bodyB) * cachedImpulse->normalImpulse;
+                const float previousTangentImpulse = cachedImpulse->tangentImpulse;
+                cachedImpulse->tangentImpulse =
+                    std::max(-maxFrictionImpulse,
+                             std::min(previousTangentImpulse + tangentImpulseMagnitude,
+                                      maxFrictionImpulse));
+                cachedImpulse->tangent = tangent;
+                clampedTangentImpulse = cachedImpulse->tangentImpulse - previousTangentImpulse;
+            } else {
+                const float maxFrictionImpulse = combinedFriction(*bodyA, bodyB) * impulseMagnitude;
+                clampedTangentImpulse =
+                    std::max(-maxFrictionImpulse, std::min(tangentImpulseMagnitude, maxFrictionImpulse));
+            }
+
+            applyImpulseAtPoint(*bodyA, bodyB, tangent * clampedTangentImpulse, contact.point);
+        }
     }
 
     return stats;
