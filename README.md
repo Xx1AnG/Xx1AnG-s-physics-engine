@@ -2,8 +2,9 @@
 
 A minimal C++17 physics engine framework.
 
-The current version supports dynamic spheres and boxes falling under gravity,
-colliding with static planes, static/dynamic boxes, and other spheres.
+The current version supports dynamic spheres, boxes, and capsules falling under
+gravity, colliding with static planes, static/dynamic boxes, capsules, and other
+spheres.
 
 The core physics library does not depend on any rendering library. The optional
 raylib viewer is kept in `examples/VisualFallingSphere.cpp`.
@@ -75,6 +76,42 @@ cmake --build build --config Release --target MpeTests
 ctest --test-dir build -C Release --output-on-failure
 ```
 
+## Physics Regression / Stability Tests
+
+`MpeTests` also contains headless stability regression scenes. These tests run
+small worlds for a fixed number of steps and check metrics instead of pixels:
+
+- maximum contact penetration after the warmup window,
+- final maximum linear speed,
+- final maximum angular speed,
+- final awake/sleeping body counts,
+- final contact count.
+
+Current regression scenes cover:
+
+- sphere stack on a plane,
+- box stack on a static box,
+- horizontal capsule resting on a platform,
+- mixed sphere/box/capsule scene with static ramps and shelves.
+
+These tests are meant to catch obvious solver regressions: deep penetration,
+exploding velocities, lost support contacts, or bodies that fail to settle in a
+simple rest scene. They do not prove the engine is physically exact.
+
+When adding a new scene, add a focused test in `tests/MpeTests.cpp` using
+`runStabilityRegression(world, steps, dt, warmupSteps)`. Start with a simple
+expected outcome:
+
+- Resting scene: final speed near zero, all dynamic bodies sleeping, support
+  contacts still present, and max warmup penetration below a small threshold.
+- Moving scene: velocity must stay bounded, penetration must stay bounded, and
+  the scene must keep plausible contacts without numerical explosion.
+- Sliding/low-friction scene: do not require sleeping; check bounded
+  penetration and bounded speed instead.
+
+Use the GDI viewer for visual diagnosis, but keep the regression test as the
+source of truth for whether a later code change broke the scene.
+
 ## Build Visual Example
 
 ### Win32 GDI Viewer Recommended On Windows
@@ -92,8 +129,15 @@ cmake --build build --config Release --target GdiMixedShapes
 ```
 
 `GdiMixedShapes` includes a ground plane, static box obstacles, moving spheres,
-and moving oriented boxes. Press `1`-`6` to switch between mixed,
-sphere-sphere, sphere-box, box-plane, box-box face, and box-box edge scenes.
+moving capsules, and moving oriented boxes. Press `1`-`8` to switch between
+mixed, sphere-sphere, sphere-box, box-plane, box-box face, box-box edge,
+capsules, and capsule torque scenes. The viewer starts in a clean x-y debug
+view because the demo bodies are centered on the z=0 lane; this is the least
+misleading view for checking contacts. Press `P` to switch to the optional
+lightweight 2.5D sketch projection. Boxes, spheres, and capsules keep single
+clean silhouettes in that mode; boxes only add a subtle offset shadow and z-axis
+marker instead of fake 3D faces, so the debug view does not imply contacts that
+are not present.
 Press `D` to toggle AABB/contact normal/contact point debug overlay, `F` to
 toggle contact labels with penetration depth, feature ids, broadphase pair
 lifetime, and cached normal/tangent impulses (`jn`/`jt`), `V` to toggle
@@ -185,21 +229,25 @@ Each `World::step(dt)` performs:
 1. Clear accumulated forces.
 2. Apply gravity to awake dynamic bodies.
 3. Use broadphase candidate pairs, then detect contacts and generate contact
-   manifolds for box-plane and box-box pairs.
+   manifolds for box-plane, box-box, and capsule-plane pairs.
 4. Build dynamic contact islands, waking sleeping bodies if their island
    contains an awake body.
-5. Apply penalty-based contact forces to one or both awake bodies.
-6. Integrate awake linear/angular velocities from gravity, penalty forces, and
-   damping.
-7. Warm-start active contacts with cached normal/tangent impulses from the
+5. Build a `SolverContext` from the current `WorldSettings`, then solve active
+   islands independently.
+6. Optionally apply penalty-based contact forces per active island when
+   `penaltyForcesEnabled` is true.
+7. Integrate awake linear/angular velocities from gravity, optional penalty
+   forces, and damping.
+8. Warm-start each active island with cached normal/tangent impulses from the
    previous frame.
-8. Apply weighted normal and friction impulses at contact points for the
-   configured velocity solver iteration count.
-9. Integrate awake positions and orientations with the solved velocities.
-10. Re-detect contacts and iteratively solve position constraints to reduce
-   penetration for all supported contact pairs.
-11. Apply one final impulse pass to remove residual inward contact velocity.
-12. Put quiet islands to sleep when their bodies stay below the configured
+9. Apply weighted normal and friction impulses per island for the configured
+   velocity solver iteration count.
+10. Integrate awake positions and orientations with the solved velocities.
+11. Re-detect contacts and iteratively solve split impulse position correction
+   per awake island.
+12. Apply one final per-island impulse pass to remove residual inward contact
+   velocity.
+13. Put quiet islands to sleep when their bodies stay below the configured
     linear/angular velocity thresholds long enough.
 
 ## Shapes
@@ -209,6 +257,9 @@ Each `World::step(dt)` performs:
   `dot(normal, point) = offset`.
 - `BoxShape(halfExtents)` represents a box in the rigid body's local space.
   The body's orientation turns it into an OBB in world space.
+- `CapsuleShape(radius, halfHeight)` represents a capsule whose inner segment
+  runs along the rigid body's local Y axis. The body's orientation rotates the
+  capsule segment in world space.
 
 The ground in the examples is now a static `RigidBody` with a `PlaneShape`
 instead of a special `World::groundY` value.
@@ -218,9 +269,11 @@ instead of a special `World::groundY` value.
 The first broadphase layer is intentionally compact:
 
 - `AABB` stores finite shape bounds and overlap tests.
-- `computeAABB()` supports spheres and oriented boxes.
+- `computeAABB()` supports spheres, oriented boxes, and capsules.
 - Infinite planes do not produce finite AABBs and are passed through as
   plane-body candidate pairs.
+- `RigidBody` owns a collision `layer` and `mask`. A candidate pair is kept
+  only when `A.mask & B.layer` and `B.mask & A.layer` are both non-zero.
 - `Broadphase::computePairs()` uses a single-axis sweep-and-prune pass on
   finite shape AABBs, then performs a full AABB overlap check before
   narrowphase collision detection.
@@ -232,6 +285,25 @@ The first broadphase layer is intentionally compact:
 
 This keeps the broadphase/narrowphase boundary explicit while avoiding a full
 finite-body pair loop.
+
+## Collision Filtering
+
+Every `RigidBody` starts on `kDefaultCollisionLayer` with
+`kAllCollisionLayers` as its mask, so existing examples keep colliding by
+default.
+
+Use `setCollisionLayer()`, `setCollisionMask()`, or `setCollisionFilter()` to
+control which bodies can generate contacts:
+
+```cpp
+player->setCollisionFilter(0x00000002u, 0x00000001u);
+ground->setCollisionFilter(0x00000001u, 0x00000002u);
+```
+
+The rule is reciprocal: body A must allow body B's layer, and body B must allow
+body A's layer. Filtering happens in broadphase, before narrowphase contact
+generation, so filtered pairs do not create contacts, islands, warm-start cache
+entries, or solver work.
 
 ## Sleeping And Islands
 
@@ -255,17 +327,26 @@ Each `RigidBody` owns a `Material`:
 - `stiffness` controls penalty spring strength.
 - `damping` controls normal contact damping.
 - `restitution` controls normal bounce in the impulse solver.
-- `friction` controls linear tangential impulse in the impulse solver.
+- `friction` is kept as a backward-compatible alias for dynamic friction.
+- `staticFriction` controls the maximum tangent impulse used to stop small
+  sliding motion.
+- `dynamicFriction` controls the sliding friction clamp once the static limit
+  is exceeded.
 - `rollingFriction` controls contact-based damping of angular velocity tangent
   to the contact plane.
 
-The current penalty solver combines contact materials and uses `stiffness` and
-`damping` when computing normal contact force. The impulse solver uses
-`restitution` for immediate normal velocity response and `friction` to reduce
-tangential relative velocity. It also applies `rollingFriction` to reduce
-rolling spin only while a body is in contact. The position solver applies
-inverse-mass-weighted translation corrections after integration so contacts do
-not rely on plane-specific clamps.
+The penalty solver combines contact materials and uses `stiffness` and
+`damping` when computing normal contact force, but `World` keeps penalty forces
+disabled by default. Enable `WorldSettings::penaltyForcesEnabled` and tune
+`penaltyForceScale` only when you want spring-damper forces as an auxiliary
+stabilizer. The impulse solver uses `restitution` for immediate normal velocity
+response, then tries static friction first and falls back to dynamic friction
+when the tangent impulse needed to stop sliding exceeds the static limit. It
+also applies `rollingFriction` to reduce rolling spin only while a body is in
+contact. Split impulse is used by default for post-integration penetration
+correction: it solves pseudo velocities and then applies those pseudo velocities
+to position/orientation, without changing the real linear or angular velocities.
+The older direct position solver remains available as a fallback.
 
 The impulse solver can also use a small `ContactImpulseCache`. `World` owns this
 cache and warm-starts contacts by reapplying the previous frame's accumulated
@@ -273,6 +354,25 @@ normal and tangent impulses before solving the current frame. Cache keys are
 based on body pointers plus `ContactFeature` ids when available, with quantized
 contact point and normal kept as a fallback for contacts that do not yet have a
 stable feature id.
+
+Internally, the impulse path is now organized as a small constraint-solver
+pipeline. Contacts are first converted into `ContactConstraint` rows, dynamic
+bodies are cached as lightweight `SolverBody` entries, and the current backend
+solves those rows with the existing Sequential Impulse / PGS iteration model.
+For eligible two-point box-plane and box-box face manifolds, the backend solves
+the coupled normal impulses as a tiny 2x2 block instead of treating each point
+as an isolated scalar row. Friction still runs per contact point after the
+normal pass.
+The split impulse backend uses the same workspace but operates on separate
+pseudo velocities. This keeps the public `ImpulseSolver` API stable while
+making later backends such as joint solving or alternative solver algorithms
+easier to add.
+
+`World` now dispatches velocity, position, and final cleanup solves per island.
+The shared `SolverContext` carries the timestep, a solver-only settings snapshot,
+and the optional warm-start cache into those per-island calls. This keeps solver
+configuration out of individual backends and makes later per-island ordering or
+parallel solving easier to add.
 
 `World` stores simulation-level knobs in `WorldSettings`:
 
@@ -285,6 +385,11 @@ stable feature id.
   pass, clamped to `[0, 1]` by `World::setSettings()`.
 - `positionPenetrationSlop` leaves a small tolerated penetration to reduce
   jitter.
+- `splitImpulseEnabled` selects split impulse penetration correction when true,
+  and the older direct position solver fallback when false.
+- `penaltyForcesEnabled` enables optional spring-damper contact forces before
+  velocity integration. It is disabled by default.
+- `penaltyForceScale` scales those optional penalty forces.
 - `warmStarting` enables cached contact impulses across frames.
 - `warmStartScale` scales cached impulses before applying them, clamped to
   `[0, 1]`.
@@ -308,15 +413,25 @@ write into the same settings object.
   pair lifetime changes in the cached broadphase.
 - `broadphaseFinitePairChecks`: finite proxy overlap checks after the x-axis
   sweep.
+- `broadphaseFilteredPairs`: plane or AABB-overlapping pairs rejected by
+  collision layer/mask rules.
 - `broadphaseSortSwaps`: insertion-sort movement needed to restore SAP order.
 - `broadphaseMaxPairLifetime` and `broadphaseAveragePairLifetime`: current
   pair lifetime summary.
 - `contacts`: contacts generated from those initial pairs.
+- `penaltyContacts`: contacts processed by the optional penalty-force pass.
 - `velocityIterations`: velocity solver passes that actually ran.
 - `velocityContacts`: contacts processed by the velocity solver across passes.
-- `positionIterations`: position solver passes that actually ran.
+- `velocityIslandSolves`: active islands solved by the velocity solver.
+- `velocityNormalBlockSolves`: two-point normal manifold blocks solved by the
+  velocity solver.
+- `positionIterations`: position correction passes that actually ran.
 - `positionContacts`: contacts processed during position correction.
+- `positionIslandSolves`: awake islands solved during position correction.
 - `postPositionContacts`: contacts remaining after position correction.
+- `postPositionIslandSolves`: islands solved by the final cleanup impulse pass.
+- `postPositionNormalBlockSolves`: two-point normal manifold blocks solved by
+  the final cleanup impulse pass.
 - `warmStartedContacts`: contacts that received a cached impulse this step.
 - `cachedImpulses`: active contact impulse cache entries after pruning.
 - `islands`, `activeIslands`, `sleepingIslands`: island counts from the current
@@ -336,6 +451,12 @@ Current manifold support:
 - Box-plane: uses penetrating box corners projected onto the plane.
 - Box-box: uses OBB-vs-OBB SAT for detection, SAT face clipping for face-face
   manifolds, and closest-edge points for edge-edge manifolds.
+- Capsule-plane: uses capsule endpoint spheres projected onto the plane, so a
+  horizontal capsule can rest on two points.
+- Capsule-box: uses endpoint contacts when the capsule side lies against a
+  box face, while keeping a single analytic fallback for point-like hits.
+- Capsule-capsule: parallel overlapping capsules can generate two contacts
+  across the overlapping segment interval.
 
 ## Rotation
 
@@ -356,6 +477,8 @@ Current inertia support:
 
 - Sphere: `I = 2/5 * mass * radius^2`
 - Axis-aligned box: diagonal inertia from full box dimensions
+- Capsule: approximate diagonal inertia for a uniform-density capsule,
+  including the hemisphere centroid offset term
 - Static bodies and planes: zero inverse inertia
 - Dynamic bodies expose a world-space inverse inertia matrix computed from the
   current orientation
@@ -363,36 +486,43 @@ Current inertia support:
 ## Current Limitations
 
 - Rotation state, angular integration, and angular collision impulses exist.
-- Sphere, infinite plane, and oriented box shapes are implemented.
-- Sphere-plane, sphere-sphere, sphere-OBB, OBB-plane, and OBB-OBB collision are
+- Sphere, infinite plane, oriented box, and capsule shapes are implemented.
+- Sphere-plane, sphere-sphere, sphere-OBB, sphere-capsule, capsule-plane,
+  capsule-OBB, capsule-capsule, OBB-plane, and OBB-OBB collision are
   implemented.
 - Box contacts use orientation and can generate multiple contact points.
+  Capsule-plane, capsule-box side contacts, and parallel capsule-capsule
+  contacts can also generate small manifolds.
 - Broadphase uses a cached single-axis SAP in `World`, but it still sweeps only
   one axis.
-- Sleeping and contact islands exist, but island solving is still a filtering
-  layer around the current global solvers, not a full per-island solver pipeline.
+- Sleeping and contact islands are used by the solver pipeline, but joints are
+  not part of island construction yet.
 - Persistent contact feature ids are implemented for the common sphere, plane,
   and box contact paths. Sphere-box contacts use face/edge/corner topology on
   the box side, and box-box face clipping stores topological clipped
-  vertex/edge/face feature ids for both bodies.
+  vertex/edge/face feature ids for both bodies. Capsule contacts use stable
+  start endpoint, end endpoint, and side feature ids.
 - Rendering is example-only; the physics engine has no renderer abstraction yet.
 - The raylib example may be unreliable on machines with problematic OpenGL
   drivers; use `GdiFallingSphere` on Windows when that happens.
-- The contact response is still a simple hybrid of impulse, penalty force, and
-  position correction, so parameters and timestep affect stability and bounce
-  behavior.
+- The default contact response is impulse plus split impulse position
+  correction. Penalty force is now optional, but solver parameters and timestep
+  still affect stability and bounce behavior.
+- The velocity solver has a first 2-point normal block path for box-plane and
+  box-box face manifolds, but friction and larger manifolds are still solved as
+  scalar contact rows.
 - Rolling friction is a simple contact-space angular damping term, not a full
   rolling constraint model.
 - OBB-OBB manifolds use SAT face clipping for face-face contacts and a
   dedicated closest-edge fallback for edge-edge contacts.
 - Inertia is still authored as a local diagonal tensor for the current built-in
-  shapes; arbitrary local inertia tensors are not implemented yet.
+  shapes; capsule inertia is approximate and arbitrary local inertia tensors
+  and center-of-mass offsets are not implemented yet.
 
 ## Recommended Next Steps
 
-1. Convert velocity and position solving to an explicit per-island loop so
-   solver ordering and future parallelism are easier to control.
-2. Add broadphase pair lifetime visualization for non-contacting candidate
-   pairs, not only contacts.
-3. Add runtime debug controls for solver parameters such as iteration count,
+1. Add joint constraints to reuse the solver workspace for non-contact
+   constraints.
+2. Add runtime debug controls for solver parameters such as iteration count,
    warm-start scale, and friction.
+3. Add block friction or friction-cone refinement for multi-point manifolds.

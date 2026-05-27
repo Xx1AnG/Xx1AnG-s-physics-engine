@@ -7,7 +7,8 @@ namespace mpe {
 enum class ShapeType {
     Sphere,
     Plane,
-    Box
+    Box,
+    Capsule
 };
 
 class Shape {
@@ -53,6 +54,17 @@ public:
           halfExtents(halfExtentsValue) {}
 
     Vec3 halfExtents;
+};
+
+class CapsuleShape final : public Shape {
+public:
+    CapsuleShape(float radiusValue, float halfHeightValue)
+        : Shape(ShapeType::Capsule),
+          radius(radiusValue),
+          halfHeight(halfHeightValue) {}
+
+    float radius;
+    float halfHeight;
 };
 
 } // namespace mpe

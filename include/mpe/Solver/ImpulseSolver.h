@@ -6,19 +6,16 @@
 
 #include "mpe/Core/Contact.h"
 #include "mpe/Math/Vec3.h"
+#include "mpe/Solver/ConstraintSolver.h"
+#include "mpe/Solver/SolverContext.h"
 
 namespace mpe {
-
-struct ContactImpulse {
-    float normalImpulse = 0.0f;
-    float tangentImpulse = 0.0f;
-    Vec3 tangent = Vec3();
-};
 
 struct ImpulseSolverStats {
     std::size_t iterations = 0;
     std::size_t contacts = 0;
     std::size_t warmStartedContacts = 0;
+    std::size_t normalBlockSolves = 0;
 };
 
 class ContactImpulseCache {
@@ -28,6 +25,10 @@ public:
     void pruneUnused();
     std::size_t size() const;
     const ContactImpulse* findForDebug(const Contact& contact) const;
+
+    // Mutable lookup API used by solver backends while building constraints.
+    ContactImpulse* find(const Contact& contact);
+    ContactImpulse& getOrCreate(const Contact& contact);
 
 private:
     friend class ImpulseSolver;
@@ -62,9 +63,6 @@ private:
 
     static Key makeKey(const Contact& contact);
 
-    ContactImpulse* find(const Contact& contact);
-    ContactImpulse& getOrCreate(const Contact& contact);
-
     std::unordered_map<Key, Entry, KeyHash> m_entries;
     std::size_t m_frame = 0;
 };
@@ -78,6 +76,16 @@ public:
                              bool warmStart,
                              float warmStartScale = 1.0f,
                              int iterations = 1) const;
+    ImpulseSolverStats solve(const std::vector<Contact>& contacts,
+                             const SolverContext& context) const;
+    ImpulseSolverStats solveSplitImpulse(const std::vector<Contact>& contacts,
+                                         float dt,
+                                         int iterations,
+                                         float correctionPercent,
+                                         float penetrationSlop) const;
+    ImpulseSolverStats solveSplitImpulse(const std::vector<Contact>& contacts,
+                                         const SolverContext& context,
+                                         int iterations = 1) const;
 };
 
 } // namespace mpe

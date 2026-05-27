@@ -17,6 +17,7 @@ struct BroadphasePairInfo;
 class BroadphaseCache;
 struct ContactImpulse;
 class ContactImpulseCache;
+struct SolverContext;
 
 class World {
 public:
@@ -56,14 +57,18 @@ public:
 
 private:
     void applyGravity();
-    std::vector<Contact> prepareActiveIslandContacts(const std::vector<Island>& islands);
+    std::vector<const Island*> prepareActiveIslands(const std::vector<Island>& islands);
+    std::vector<const Island*> collectAwakeIslands(const std::vector<Island>& islands) const;
     std::size_t detectCachedContacts(std::vector<Contact>& contacts);
     std::size_t detectContacts(std::vector<Contact>& contacts) const;
-    std::vector<Contact> filterAwakeContacts(const std::vector<Contact>& contacts) const;
     void copyBroadphaseStats();
     void updateSleepState(const std::vector<Island>& islands, float dt);
     void countAwakeAndSleepingBodies();
-    void solvePositionConstraints();
+    void solvePenaltyIslands(const std::vector<const Island*>& islands);
+    void solveVelocityIslands(const std::vector<const Island*>& islands,
+                              const SolverContext& context);
+    void solvePositionConstraints(const SolverContext& context);
+    void solvePostPositionVelocity(const SolverContext& context);
 
     std::vector<std::shared_ptr<RigidBody>> m_bodies;
     WorldSettings m_settings;

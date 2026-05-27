@@ -32,6 +32,7 @@ struct BroadphaseStats {
     std::size_t proxyRemovals = 0;
     std::size_t finitePairChecks = 0;
     std::size_t planePairs = 0;
+    std::size_t filteredPairs = 0;
     std::size_t candidatePairs = 0;
     std::size_t newPairs = 0;
     std::size_t persistentPairs = 0;

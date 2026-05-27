@@ -1,6 +1,6 @@
 # MyPhysicsEngine 工程笔记
 
-Last updated: 2026-05-25
+Last updated: 2026-05-26
 
 本文档用于记录 MyPhysicsEngine 已实现的功能、核心算法、迭代优化逻辑和当前限制。README 主要保留构建和运行入口；这里记录更完整的设计原因和演进过程。后续每次新增功能或优化求解稳定性，都应该同步更新本文档。
 
@@ -22,7 +22,7 @@ MyPhysicsEngine 当前目标不是追求完整商用物理引擎，而是逐步�
 | `include/mpe/Math` | 数学基础类型 | `Vec3.h`, `Quat.h`, `Mat3.h` |
 | `include/mpe/Core` | 刚体、形状、世界、接触、材料、统计和设置 | `RigidBody.h`, `Shape.h`, `World.h`, `Contact.h` |
 | `include/mpe/Collision` | Broadphase、AABB、narrowphase 接触检测 | `Broadphase.h`, `AABB.h`, `CollisionDetection.h` |
-| `include/mpe/Solver` | 接触响应和位置修正 | `ImpulseSolver.h`, `PenaltySolver.h`, `PositionSolver.h` |
+| `include/mpe/Solver` | 接触响应、约束求解和位置修正 | `ConstraintSolver.h`, `ImpulseSolver.h`, `PenaltySolver.h`, `PositionSolver.h` |
 | `include/mpe/Integration` | 数值积分 | `SemiImplicitEuler.h` |
 | `examples` | 控制台示例和可视化示例 | `BoxStack.cpp`, `GdiFallingSphere.cpp`, `GdiMixedShapes.cpp` |
 | `tests` | 无外部依赖的小型测试 | `MpeTests.cpp` |
@@ -39,12 +39,17 @@ MyPhysicsEngine 当前目标不是追求完整商用物理引擎，而是逐步�
 | Sphere shape | 已实现 | `include/mpe/Core/Shape.h` | 半径定义的球 |
 | Plane shape | 已实现 | `include/mpe/Core/Shape.h` | 无限平面 `dot(n, p) = offset` |
 | Box shape | 已实现 | `include/mpe/Core/Shape.h` | local half extents，结合 orientation 成为 OBB |
+| Capsule shape | 已实现 | `include/mpe/Core/Shape.h` | local Y 轴线段加半径，结合 orientation 成为旋转 capsule |
 | RigidBody translation | 已实现 | `RigidBody.h/.cpp` | 位置、速度、力、质量、逆质量 |
 | RigidBody rotation | 已实现 | `RigidBody.h/.cpp` | orientation、angular velocity、torque、inertia |
 | Semi-implicit Euler | 已实现 | `src/Integration/SemiImplicitEuler.cpp` | 可拆分速度积分和位置积分 |
 | Sphere-plane contact | 已实现 | `src/Collision/CollisionDetection.cpp` | 球和平面接触 |
 | Sphere-sphere contact | 已实现 | `src/Collision/CollisionDetection.cpp` | 球和球接触 |
 | Sphere-OBB contact | 已实现 | `src/Collision/CollisionDetection.cpp` | 球和旋转盒接触 |
+| Sphere-capsule contact | 已实现 | `src/Collision/CollisionDetection.cpp` | 球心到 capsule 轴线段最近点 |
+| Capsule-plane contact | 已实现 | `src/Collision/CollisionDetection.cpp` | capsule 端点球和平面，`detectContacts` 可生成双端点 manifold |
+| Capsule-OBB contact | 已实现 | `src/Collision/CollisionDetection.cpp` | capsule 轴线段到 OBB 的最近点 |
+| Capsule-capsule contact | 已实现 | `src/Collision/CollisionDetection.cpp` | 两条 capsule 轴线段最近点 |
 | OBB-plane contact | 已实现 | `src/Collision/CollisionDetection.cpp` | 旋转盒和平面接触 |
 | OBB-OBB SAT | 已实现 | `src/Collision/CollisionDetection.cpp` | OBB 和 OBB 分离轴检测 |
 | Contact manifold | 已实现 | `src/Collision/CollisionDetection.cpp` | box-plane、box-box 多接触点 |
@@ -53,14 +58,19 @@ MyPhysicsEngine 当前目标不是追求完整商用物理引擎，而是逐步�
 | AABB | 已实现 | `include/mpe/Collision/AABB.h` | sphere 和 OBB 的有限包围盒 |
 | Broadphase SAP | 已实现 | `src/Collision/Broadphase.cpp` | 单轴 sweep-and-prune |
 | Broadphase proxy cache | 已实现 | `Broadphase.h/.cpp`, `World.cpp` | `World` 复用 finite-body proxies，并记录 pair lifetime |
+| Collision filtering | 已实现 | `RigidBody.h/.cpp`, `Broadphase.cpp` | layer/mask 在 broadphase 阶段过滤不需要碰撞的 pair |
 | IslandBuilder | 已实现 | `include/mpe/Core/Island.h`, `src/Core/Island.cpp` | 根据 contact graph 把动态刚体分成 islands |
 | Sleeping | 已实现，初版 | `RigidBody.h/.cpp`, `World.cpp` | 低速 island 可休眠，被 awake island contact 唤醒 |
-| Penalty solver | 已实现 | `src/Solver/PenaltySolver.cpp` | spring-damper 接触力 |
-| Impulse solver | 已实现 | `src/Solver/ImpulseSolver.cpp` | 法向冲量、摩擦冲量、角冲量 |
+| Penalty solver | 已实现，可选 | `src/Solver/PenaltySolver.cpp`, `WorldSettings.h` | spring-damper 接触力，默认不参与 `World::step()` |
+| SolverContext | 已实现 | `include/mpe/Solver/SolverContext.h`, `World.cpp` | 从 `WorldSettings` 生成 solver 参数快照，传入每个 island solve |
+| Constraint solver workspace | 已实现 | `include/mpe/Solver/ConstraintSolver.h`, `src/Solver/ConstraintSolver.cpp` | `SolverBody` 速度缓存和 `ContactConstraint` 约束行 |
+| Impulse solver / SI-PGS backend | 已实现 | `src/Solver/ImpulseSolver.cpp` | 法向冲量、摩擦冲量、角冲量 |
+| Normal block solver | 已实现，初版 | `src/Solver/ImpulseSolver.cpp` | 对合格的两点 box-plane / box-box face manifold 做 2x2 法向耦合求解 |
 | Velocity solver iterations | 已实现 | `WorldSettings.h`, `ImpulseSolver.cpp` | impulse solver 可配置多次迭代 |
 | Position solver | 已实现 | `src/Solver/PositionSolver.cpp` | 位置级穿透修正 |
+| Split impulse | 已实现，初版 | `ConstraintSolver.h`, `ImpulseSolver.cpp`, `World.cpp` | 用伪速度做位置修正，减少对真实速度的能量污染 |
 | Warm starting | 已实现，初版 | `ImpulseSolver.h/.cpp`, `World.cpp` | 缓存上一帧接触冲量 |
-| Materials | 已实现 | `include/mpe/Core/Material.h` | stiffness、damping、restitution、friction、rollingFriction |
+| Materials | 已实现 | `include/mpe/Core/Material.h` | stiffness、damping、restitution、static/dynamic friction、rollingFriction |
 | WorldSettings | 已实现 | `include/mpe/Core/WorldSettings.h` | gravity、position solver、warm start 参数 |
 | WorldStats | 已实现 | `include/mpe/Core/WorldStats.h` | pair/contact/solver/cache 统计 |
 | GDI viewer | 已实现 | `examples/GdiFallingSphere.cpp`, `examples/GdiMixedShapes.cpp` | Windows GDI 可视化和 debug overlay |
@@ -75,21 +85,22 @@ MyPhysicsEngine 当前目标不是追求完整商用物理引擎，而是逐步�
 
 1. 清空所有刚体上一帧累计的 force 和 torque。
 2. 对 awake 动态刚体施加 gravity。
-3. Cached broadphase 更新 finite-body proxies，并生成候选 body pairs。
+3. Cached broadphase 更新 finite-body proxies，并按 collision layer/mask 生成候选 body pairs。
 4. Narrowphase 对候选 pairs 生成 contacts 和 manifolds。
 5. IslandBuilder 根据 contacts 构建动态刚体 contact islands。
 6. 如果 island 内存在 awake body，则唤醒该 island 的所有动态 body；全 sleeping island 会跳过求解。
-7. Penalty solver 根据穿透深度给 awake bodies 添加 spring-damper 接触力。
-8. Semi-implicit Euler 先只积分 awake bodies 的线速度和角速度，让 gravity/penalty 进入当前帧速度。
-9. 如果启用 warm starting，对 active contacts 重新应用上一帧缓存的 normal/tangent impulse。
-10. Impulse solver 按 `velocityIterations` 多次迭代计算当前帧法向冲量和摩擦冲量。
-11. Semi-implicit Euler 再用求解后的速度积分位置和姿态。
-12. 重新检测接触，Position solver 只对 awake contacts 迭代修正穿透。
-13. 再做一次 impulse pass，移除位置修正后残留的向内速度。
-14. 如果 island 持续低速超过阈值，则整组 sleep。
-15. prune warm-start cache，并写入 `WorldStats`，包括 broadphase、island 和 sleep 统计。
+7. 根据 `WorldSettings` 构建 `SolverContext`，然后逐 active island 调度求解。
+8. 如果 `penaltyForcesEnabled` 打开，Penalty solver 根据穿透深度给每个 active island 的 awake bodies 添加 spring-damper 接触力；默认关闭。
+9. Semi-implicit Euler 先只积分 awake bodies 的线速度和角速度，让 gravity 和可选 penalty force 进入当前帧速度。
+10. 如果启用 warm starting，对每个 active island 重新应用上一帧缓存的 normal/tangent impulse。
+11. Impulse solver 对每个 active island 按 `velocityIterations` 多次迭代计算当前帧法向冲量和摩擦冲量；合格的两点 box-plane / box-box face manifold 会走 2x2 法向 block solve。
+12. Semi-implicit Euler 再用求解后的速度积分位置和姿态。
+13. 重新检测接触，默认用 split impulse 逐 awake island 迭代修正穿透；关闭 `splitImpulseEnabled` 时退回旧 PositionSolver。
+14. 再逐 island 做一次 impulse pass，移除位置修正后残留的向内速度。
+15. 如果 island 持续低速超过阈值，则整组 sleep。
+16. prune warm-start cache，并写入 `WorldStats`，包括 broadphase、island 和 sleep 统计。
 
-这是一套混合流程：penalty force 提供弹簧阻尼式稳定力，impulse 负责直接速度响应，position solver 负责减少可见穿透。速度积分被拆成两段后，gravity 会先进入速度，再交给 impulse solver 处理，因此 resting contact 能在同一帧产生支撑冲量，而不是主要依赖 penalty 弹簧。它不是最终的工业级约束求解器，但很适合作为学习和迭代框架。
+默认接触响应现在主要由 impulse 和 split impulse/position correction 负责：impulse 做直接速度响应，split impulse/position correction 负责减少可见穿透。Penalty force 保留为可选弹簧阻尼辅助项，而不是默认支撑机制。速度积分被拆成两段后，gravity 会先进入速度，再交给 impulse solver 处理，因此 resting contact 能在同一帧产生支撑冲量，而不是主要依赖 penalty 弹簧。它不是最终的工业级约束求解器，但很适合作为学习和迭代框架。
 
 ## Math 模块
 
@@ -259,6 +270,47 @@ distance < radius
 
 如果球心在盒子内部，则选择最近的 box face 作为接触法线。
 
+### Capsule
+
+`CapsuleShape(radius, halfHeight)` 定义为局部 Y 轴上的线段加半径：
+
+```text
+local segment = (0, -halfHeight, 0) -> (0, halfHeight, 0)
+world segment = body.position + body.orientation * local segment
+```
+
+当前 capsule 相关碰撞都使用解析最近点：
+
+- Sphere-capsule：球心到 capsule 轴线段最近点，按两个半径和判断接触。
+- Capsule-plane：两个 capsule 端点球到平面的 signed distance，单点检测选择更深端点；`detectContacts()` 会为两个穿透端点生成 manifold。
+- Capsule-capsule：两条轴线段之间最近点，按两个 capsule 半径和判断接触。
+- Capsule-OBB：先把 capsule 轴线段变换到 box local space，再求线段到 AABB 的最近点；如果轴线段在盒内，则选择最近 face 作为推出方向。
+
+Capsule-OBB 最近点不是用采样实现，而是把线段到 AABB 的距离写成分段二次函数，在每个区间内求最优 `t`，并在等距情况下优先选择 segment 中部，避免平行贴面时稳定地落到端点/边上。
+
+Capsule feature id 当前使用三个拓扑槽：
+
+```text
+0 = start endpoint
+1 = end endpoint
+2 = side
+```
+
+Sphere-capsule、capsule-box、capsule-capsule 都会把轴线最近点参数 `t` 映射到这些 feature id。平行 segment 最近点如果出现重叠区间，会优先选重叠中点，避免单点接触在端点 feature 上抖动。`detectContacts()` 额外生成：
+
+- capsule-plane：两个端点都穿透时生成两个 endpoint contacts。
+- capsule-box：端点球接触同一 box face 时生成两个 endpoint contacts；只有局部命中时保留单点 fallback。
+- capsule-capsule：平行且轴线投影重叠时，在重叠区间两端生成两个 contacts。
+
+可视化层里 `GdiMixedShapes` 对 capsule 额外绘制了长轴、径向轴、双侧表面条纹和端点 tick。这样做不是改变物理结果，而是让 capsule 的姿态变化更容易观察：如果接触点偏离质心，impulse solver 会通过 `cross(radius, impulse)` 改变角速度，条纹和径向轴会明显显示这种旋转。
+
+当前 capsule 的质量属性默认按均匀密度近似处理：`RigidBody` 只接收总质量，内部把 capsule 拆成中间圆柱和两端半球，并根据体积比例分配质量来估算 local diagonal inertia。绕 capsule 长轴的惯量使用圆柱轴向惯量加两端半球轴向惯量；绕横轴的惯量额外加入半球质心相对端点的偏移项，让长胶囊的转动阻力更接近实体胶囊。也就是说，质量中心默认在 capsule 几何中心，惯量张量默认和局部主轴对齐。非均匀密度会影响两个核心量：
+
+- center of mass：如果质量分布偏一端，真实质心不再等于几何中心。
+- inertia tensor：同样质量和外形下，质量越靠外越难转动，质量越靠中心越容易转动。
+
+当前引擎还没有 `centerOfMassLocal`、自定义 local inertia tensor 或 parallel-axis correction，因此不支持真实的非均匀密度 capsule。后续如果要支持这一点，推荐新增 `MassProperties`，包含 `mass`、`centerOfMassLocal` 和 `localInertiaTensor`，再让 `RigidBody` 的位置/姿态和碰撞 shape 的局部原点解耦。
+
 ### OBB-plane
 
 盒子和平面接触使用 support radius：
@@ -398,18 +450,20 @@ cached broadphase，使 finite-body proxies 和 pair lifetime 能跨帧保留。
 
 - Sphere: center +/- radius
 - Box: 使用 OBB 三个轴的绝对投影计算 world extents
+- Capsule: world-space segment endpoints 的 min/max 再向外扩 radius
 
 Plane 是无限形状，不产生有限 AABB。
 
 ### SAP 流程
 
 1. 遍历所有 body。
-2. Plane 相关 pair 直接加入候选，跳过 static-static。
+2. Plane 相关 pair 先跳过 static-static，再按 collision filter 判断是否进入候选。
 3. 非 plane finite body 更新或插入 cached AABB proxy。
 4. 用 insertion sort 按 `aabb.min.x` 恢复 proxy 顺序。
 5. 从左到右扫描，如果 `next.min.x > current.max.x` 就提前 break。
 6. 对剩余候选做完整 AABB overlap 检查。
-7. 用 body pair key 更新 pair lifetime，移除本帧不再存在的 pair。
+7. AABB 重叠后再按 collision filter 判断是否进入候选。
+8. 用 body pair key 更新 pair lifetime，移除本帧不再存在的 pair。
 
 为什么选择 SAP：
 
@@ -417,6 +471,31 @@ Plane 是无限形状，不产生有限 AABB。
 - 对物体运动连续、排序变化小的场景有效。
 - cached proxies 可以利用 temporal coherence，通常只需要少量 insertion-sort 移动。
 - pair lifetime 可以给 sleeping、island 和 debug overlay 提供基础信息。
+
+### Collision filtering / layer-mask
+
+每个 `RigidBody` 都有两个 32-bit bitmask：
+
+- `collisionLayer`：这个 body 属于哪些层。
+- `collisionMask`：这个 body 愿意和哪些层发生碰撞。
+
+默认值是：
+
+```cpp
+layer = kDefaultCollisionLayer; // 0x00000001
+mask  = kAllCollisionLayers;    // 0xffffffff
+```
+
+两个 body 只有同时满足下面两个条件才会进入 narrowphase：
+
+```text
+(A.mask & B.layer) != 0
+(B.mask & A.layer) != 0
+```
+
+这意味着过滤是双向的。A 允许 B 还不够，B 也必须允许 A。当前实现把过滤放在
+broadphase 中：plane pair 在加入候选前过滤，finite pair 在完整 AABB overlap 后过滤。
+被过滤的 pair 不会生成 contact，不会进入 island，也不会写入 warm-start cache。
 
 当前局限：
 
@@ -496,6 +575,8 @@ totalForce = max(0, normalForce - dampingForce)
 
 然后沿 contact normal 对 bodyA 施加力，对 bodyB 施加反向力。
 
+`WorldSettings::penaltyForcesEnabled` 默认是 `false`，所以主世界管线默认不再依赖 penalty force。需要实验弹簧阻尼接触力时，可以打开该开关，并用 `penaltyForceScale` 整体缩放 penalty force。`PenaltySolver` 类本身仍保留默认 `1.0` scale，方便单独测试或作为辅助求解路径。
+
 优点：
 
 - 直观，容易理解。
@@ -505,11 +586,23 @@ totalForce = max(0, normalForce - dampingForce)
 
 - 对 timestep 和 stiffness 很敏感。
 - 单独使用时容易弹、抖、穿透。
-- 现在更多作为辅助稳定力，而不是唯一接触响应。
+- 现在是可选辅助稳定力，而不是默认接触响应。
 
 ### ImpulseSolver
 
-Impulse solver 直接改变速度。当前包括：
+Impulse solver 直接改变速度。当前算法路线是 Sequential Impulse / PGS：每次迭代按 contact constraint 顺序求一个冲量，并立刻把冲量写入 solver velocity，后续约束会基于更新后的速度继续求解。
+
+现在代码结构已经从“在 `ImpulseSolver.cpp` 里直接遍历 `Contact` 并修改 `RigidBody`”整理为两层：
+
+```text
+Contact -> ContactConstraint -> SolverBody workspace -> SI/PGS backend -> write back
+```
+
+- `SolverBody` 是求解器内部的轻量 body cache，保存 position、linear velocity、angular velocity、invMass 和 world inverse inertia。求解迭代只改这个 cache，最后统一写回 `RigidBody`。
+- `ContactConstraint` 是由 narrowphase `Contact` 构建出的速度级约束行，缓存 point、normal、normalMass、restitution、static/dynamic friction、rollingFriction 和可选 accumulated impulse。
+- `ImpulseSolver` 仍然保留外部 API，并负责把 contacts 构建成 workspace，再调用当前的 SI/PGS backend。
+
+当前 backend 包括：
 
 - normal impulse
 - restitution
@@ -517,6 +610,8 @@ Impulse solver 直接改变速度。当前包括：
 - angular impulse
 - rolling friction 的简化处理
 - configurable velocity iterations
+- accumulated impulse / warm start cache
+- eligible two-point normal block solve
 
 有效质量分母大致为：
 
@@ -534,21 +629,53 @@ angularVelocity += I_world^-1 * cross(radius, impulse)
 
 `WorldSettings::velocityIterations` 控制 `World::step()` 中 impulse solver 的迭代次数。每次迭代会再次遍历 contacts，并基于当前速度继续求解残余误差。配合 accumulated impulse 和 warm starting，多接触点场景会比单次 pass 更稳定。
 
-当前默认值是 `8`。如果设置为 `0`，初始 velocity solve 会被跳过，但后续 penalty、integration、position correction 仍然会运行。
+当前默认值是 `8`。如果设置为 `0`，初始 velocity solve 会被跳过，但后续 integration、position correction 仍然会运行；penalty 只有在 `penaltyForcesEnabled` 打开时才会运行。
+
+### Manifold Normal Block Solver
+
+单点 SI/PGS 会把一个 manifold 里的每个 contact 当成独立标量约束。这个方式简单，但对 box-plane、box-box face 这类两点支撑不够理想：一个接触点先被求解后会改变另一个接触点的速度，两个点之间的耦合只能靠多次迭代慢慢收敛。
+
+当前加入了一个很小的 2x2 法向 block solver：
+
+```text
+[K11 K12] [j1] = -[vn1_free]
+[K21 K22] [j2]   [vn2_free]
+```
+
+- `K` 是两个 contact normal constraint 的有效质量矩阵。
+- `j1` / `j2` 是两个接触点的累计法向冲量。
+- 求解时枚举 2 点都 active、只第 1 点 active、只第 2 点 active、两点都 inactive 这几种小 LCP 情况，并保证冲量非负。
+
+这个 block path 只用于合格的两点 `BoxPlaneCorner` 和 `BoxBoxFace` manifold，并且要求两个点属于同一对 body、normal 足够一致、restitution 近似为 0、有效质量矩阵不退化。摩擦仍然按单点 contact row 求解，因为切向摩擦更依赖当前滑动方向，后续可以再单独升级为更完整的 friction cone 或 block friction。
+
+这里故意没有替换整个 SI/PGS backend。它只是把最容易受益的“两点法向支撑”从标量行升级为 coupled solve，保持 warm start、island 调度、split impulse 和 debug stats 的结构不变。
 
 ### Friction
 
-摩擦冲量沿 tangent direction 施加。当前摩擦系数通过两个材质的几何平均组合：
+摩擦冲量沿 tangent direction 施加。当前材质拆成两个系数：
+
+- `staticFriction`：低速接触中尝试完全抵消切向相对速度的最大冲量范围。
+- `dynamicFriction`：超过静摩擦极限后，滑动状态使用的较低冲量范围。
+
+两个材质的系数都通过几何平均组合：
 
 ```text
-sqrt(frictionA * frictionB)
+sqrt(muA * muB)
 ```
 
-摩擦冲量被 clamp 到：
+求解时会先计算“如果要把切向速度降到 0，需要多少 tangent impulse”。如果这个累计冲量仍在静摩擦上限内，就使用静摩擦并尽量消除滑动：
 
 ```text
-[-mu * normalImpulse, mu * normalImpulse]
+abs(jt_desired) <= staticFriction * normalImpulse
 ```
+
+如果超过静摩擦上限，就认为接触已经滑动，改用动摩擦上限：
+
+```text
+[-dynamicFriction * normalImpulse, dynamicFriction * normalImpulse]
+```
+
+旧字段 `Material::friction` 仍保留，作为向后兼容的 dynamic friction alias。旧构造函数传入的 `frictionValue` 会同时写入 `staticFriction` 和 `dynamicFriction`，所以已有示例行为不会因为字段拆分突然改变。
 
 ### Rolling friction
 
@@ -575,6 +702,56 @@ correction = normal * correctionPercent * max(depth - slop, 0) / invMassSum
 - 位置修正不处理旋转位置误差。
 - 可能引入能量变化。
 - 仍不是完整 sequential impulse position solver。
+
+### Split Impulse
+
+Split impulse 的核心目标是：穿透修正只改 transform，不改真实线速度和角速度。
+
+旧的 PositionSolver 直接根据 penetration depth 移动 body position，简单有效，但它和 velocity solver 是两条完全不同的逻辑路径，也不自然处理 off-center contact 的姿态修正。Split impulse 把穿透修正也写成 constraint row，并在 `SolverBody` 里使用单独的 `splitLinearVelocity` 和 `splitAngularVelocity`：
+
+```text
+real velocity:  用于真实动量、弹跳、摩擦、积分后的运动状态
+split velocity: 只用于把重叠物体推开，求解结束后积分到 position/orientation
+```
+
+当前实现路径：
+
+```text
+Contact -> ContactConstraint -> SolverBody split velocity -> SplitImpulsePgsBackend -> integrate split transform
+```
+
+每个 contact 会根据：
+
+```text
+targetSplitVelocity = correctionPercent * max(depth - slop, 0) * contactWeight / dt
+```
+
+求一个沿 contact normal 的伪冲量。这个伪冲量使用和速度冲量相同的 effective mass，因此 off-center contact 会产生 `splitAngularVelocity`，最后只修正 orientation，不污染 `RigidBody::angularVelocity`。
+
+`WorldSettings::splitImpulseEnabled` 默认开启。开启时，`positionIterations`、`positionCorrectionPercent` 和 `positionPenetrationSlop` 控制 split impulse 的位置修正；关闭时仍可退回旧 `PositionSolver`。这不是更强的 block solver 或 Dantzig/LCP 求解器，但它把“速度响应”和“穿透消除”分离开，是继续做 block contact、joint constraint 和更严格 solver 的必要中间层。
+
+### SolverContext 和逐 Island 求解
+
+`SolverContext` 是本帧传给 solver 的小型上下文：
+
+```text
+dt + SolverSettings + optional ContactImpulseCache
+```
+
+`SolverSettings` 是从 `WorldSettings` 拷贝出来的 solver-only 参数快照，只包含 velocity iterations、position iterations、split impulse、warm start 等求解相关字段。这样 backend 不需要直接读取 `World`，也不会把 sleep、gravity、broadphase 等 world 级逻辑混进 solver。
+
+当前 `World::step()` 已经把求解调度改成逐 island：
+
+```text
+active island -> optional penalty force
+active island -> velocity SI/PGS
+awake island  -> split impulse position correction
+awake island  -> final velocity cleanup
+```
+
+这和之前“把所有 active contacts 合成一个数组后全局求解”的区别是：每个不相连的 contact graph 可以独立求解和统计。当前还是串行执行，但数据边界已经清楚，后续可以做 island ordering、per-island debug、并行求解，或者把 joint constraint 也接入 island graph。
+
+`WorldStats::velocityIterations` 仍表示配置层面的速度迭代 pass 数，不会因为有多个 island 就从 8 变成 16。每个 island 的实际求解次数由 `velocityIslandSolves`、`positionIslandSolves` 和 `postPositionIslandSolves` 统计，避免 debug overlay 误读。
 
 ## Warm Starting
 
@@ -633,7 +810,7 @@ normalize(orientation)
 
 `World::step()` 里会把这一步拆成两段：
 
-1. `integrateVelocities()`：把 gravity、penalty force、torque 和 damping 积分到速度/角速度。
+1. `integrateVelocities()`：把 gravity、可选 penalty force、torque 和 damping 积分到速度/角速度。
 2. Impulse solver：在当前帧外力已经进入速度后求解 contact constraints。
 3. `integratePositions()`：用求解后的速度更新位置和姿态。
 
@@ -670,6 +847,9 @@ dampingFactor = max(0, 1 - damping * dt)
 | `positionIterations` | 位置修正迭代次数 | `6` |
 | `positionCorrectionPercent` | 每次修正比例 | `0.8` |
 | `positionPenetrationSlop` | 允许的小穿透 | `0.001` |
+| `splitImpulseEnabled` | 是否用 split impulse 替代直接位置平移修正 | `true` |
+| `penaltyForcesEnabled` | 是否在速度积分前施加 spring-damper penalty force | `false` |
+| `penaltyForceScale` | penalty force 全局缩放 | `1.0` |
 | `warmStarting` | 是否启用 warm starting | `true` |
 | `warmStartScale` | 缓存 impulse 缩放 | `0.85` |
 | `sleepingEnabled` | 是否启用 island-level sleeping | `true` |
@@ -688,6 +868,7 @@ dampingFactor = max(0, 1 - damping * dt)
 | `broadphaseProxyInsertions` | 当前 step 新插入的 proxy 数 |
 | `broadphaseProxyRemovals` | 当前 step 移除的 proxy 数 |
 | `broadphaseFinitePairChecks` | x 轴 sweep 后进入完整 AABB overlap 的有限 pair 检查数 |
+| `broadphaseFilteredPairs` | 因 collision layer/mask 被 broadphase 剔除的 pair 数 |
 | `broadphaseNewPairs` | 当前 step 新出现的 candidate pair 数 |
 | `broadphasePersistentPairs` | 当前 step 从上一帧延续的 candidate pair 数 |
 | `broadphaseRemovedPairs` | 当前 step 消失的 candidate pair 数 |
@@ -695,11 +876,17 @@ dampingFactor = max(0, 1 - damping * dt)
 | `broadphaseMaxPairLifetime` | 当前 candidate pairs 中最长连续存在帧数 |
 | `broadphaseAveragePairLifetime` | 当前 candidate pairs 的平均 lifetime |
 | `contacts` | 初始 narrowphase contact 数 |
+| `penaltyContacts` | 可选 penalty force 阶段处理过的 contact 数 |
 | `velocityIterations` | 实际执行的速度级迭代次数 |
 | `velocityContacts` | 速度级求解阶段处理过的 contact 总数 |
+| `velocityIslandSolves` | 速度级求解阶段实际求解过的 island 数 |
+| `velocityNormalBlockSolves` | 速度级求解阶段执行过的两点法向 block solve 数 |
 | `positionIterations` | 实际执行的位置修正迭代次数 |
 | `positionContacts` | 位置修正阶段处理过的 contact 总数 |
+| `positionIslandSolves` | 位置修正阶段实际求解过的 island 数 |
 | `postPositionContacts` | 位置修正后仍检测到的 contact 数 |
+| `postPositionIslandSolves` | 最后清理向内速度的 impulse pass 求解过的 island 数 |
+| `postPositionNormalBlockSolves` | 最后清理 impulse pass 执行过的两点法向 block solve 数 |
 | `warmStartedContacts` | 当前 step 中 warm start 命中的 contact 数 |
 | `cachedImpulses` | prune 后仍保留的 impulse cache entry 数 |
 | `islands` | 当前 step 构建出的 dynamic contact island 数 |
@@ -744,12 +931,16 @@ Windows 下推荐 GDI viewer，因为它不依赖 OpenGL：
 - broadphase pair lifetime in contact labels
 - broadphase proxy/new/persistent/removed/check/sort stats
 - island/sleep stats, including active islands and awake/sleeping body counts
+- velocity/post-position normal block solve stats
 - tangent impulse direction, shown as an orange arrow from the contact point
 - manifold contact count
 - WorldStats
 - warm start cache stats
+- penalty contact stats when optional penalty force is enabled
 
-`GdiMixedShapes` 是当前推荐的综合验证场景：同一窗口内包含 plane、静态 OBB、动态 sphere、动态 OBB，可以观察 sphere-plane、sphere-box、box-plane、box-box 以及 broadphase pair/contact stats 是否符合预期。它还支持 `1`-`6` 切换固定验证场景，便于单独排查 sphere-sphere、sphere-box、box-plane、box-box face 和 box-box edge 路径。
+`GdiMixedShapes` 是当前推荐的综合验证场景：同一窗口内包含 plane、静态 OBB、动态 sphere、动态 OBB 和 capsule，可以观察 sphere-plane、sphere-box、box-plane、box-box、sphere-capsule、capsule-plane、capsule-box、capsule-capsule 以及 broadphase pair/contact stats 是否符合预期。它还支持 `1`-`8` 切换固定验证场景，便于单独排查 sphere-sphere、sphere-box、box-plane、box-box face、box-box edge、capsule manifold 和 capsule torque 路径。Capsule 会绘制轴线、径向线和表面条纹，用来观察偏心接触产生的角速度。
+
+`GdiMixedShapes` 默认使用干净的 x-y debug view，因为当前 demo bodies 都以 z=0 lane 为中心，纯 2D 轮廓最不容易误导接触判断。按 `P` 可以切到轻量 2.5D sketch projection，把 world z 厚度映射成屏幕上的右上偏移。Box、capsule 和 sphere 在 2.5D 下都保留单一主轮廓：box 只增加很轻的偏移阴影和绿色 z 轴标记，不再画假 3D 面；capsule 只画胶囊轮廓、长轴和一个径向标记；sphere 使用单圆轮廓、轻微深度边缘、分层明暗、高光和小接触阴影。这样牺牲一部分厚度感，但不会把 box 误读成变形长方体、把 capsule 误读成管子，或把 sphere 误读成圆柱。这个 2.5D 只是 viewer 层草图，不改变物理坐标、碰撞算法或求解结果。
 
 `GdiMixedShapes` 还支持 `S` 切换 sleeping，并会唤醒当前动态 bodies。这个开关用于区分两类现象：
 
@@ -763,7 +954,7 @@ Windows 下推荐 GDI viewer，因为它不依赖 OpenGL：
 - `0` 把这两个 scale 恢复为 `1.0`。
 - `R` 重置当前场景，但保留当前 scale。
 
-这些 scale 只影响示例创建 body 时写入的 `Material`，不是物理核心的新全局状态。每次调节都会重建当前场景，让所有 body 使用同一套新材质，避免旧材质和新材质混在一个运行状态里。
+这些 scale 只影响示例创建 body 时写入的 `Material`，不是物理核心的新全局状态。当前 GDI helper 会把输入 friction 写成 `staticFriction = frictionScale * friction`、`dynamicFriction = 0.75 * frictionScale * friction`，让低速接触比滑动接触更粘。每次调节都会重建当前场景，让所有 body 使用同一套新材质，避免旧材质和新材质混在一个运行状态里。
 
 ### raylib example
 
@@ -795,14 +986,34 @@ raylib viewer 保留为可选实验路径，只在 example 层链接 raylib。�
 - split velocity/position integration
 - damping
 - impulse solver restitution/friction/angular impulse
+- static/dynamic friction selection
+- two-point normal block solve
 - rolling friction
 - warm starting cache
 - velocity solver iterations
 - position solver
+- split impulse position correction
+- optional world penalty force path
 - WorldSettings
 - WorldStats
 - sphere rest on plane
 - box rest on box
+- headless stability regression scenes:
+  - sphere stack on plane
+  - box stack on static box
+  - capsule rest on platform
+  - mixed sphere/box/capsule scene
+
+稳定性回归测试不看画面，而是看固定时间步运行后的指标：warmup 后最大穿透、最终最大线速度、最终最大角速度、最终 contact 数和 awake/sleeping body 数。静止场景应该速度接近 0、动态体进入 sleep、支撑 contact 仍存在、最大穿透保持在小阈值内。运动或低摩擦场景不强制 sleep，但必须保证速度和穿透有界，不能出现明显数值爆炸。
+
+新增场景时推荐流程：
+
+1. 先用 GDI viewer 观察场景是否符合直觉。
+2. 在 `tests/MpeTests.cpp` 里用相同或更简化的 headless 场景复现。
+3. 用 `runStabilityRegression(world, steps, dt, warmupSteps)` 收集指标。
+4. 对静止场景检查 sleep、final speed、final contacts 和 max penetration。
+5. 对滑动/碰撞场景只检查 bounded speed、bounded penetration 和 plausible contacts。
+6. 每次修改 solver、collision、broadphase 或 sleep 逻辑后运行 `MpeTests`。
 
 推荐每次改动后运行：
 
@@ -833,48 +1044,66 @@ ctest --test-dir build -C Release --output-on-failure
 | 16 | Box-box clipped feature id | 避免 face clipping manifold 依赖 reference local slot | reference/incident 两端都用 face/edge/vertex feature，BoxStack 持续接触更稳定 | reference face 切换时仍可能 miss |
 | 17 | Sphere-box topology feature id | 避免 sphere-box 依赖 local closest-point 量化槽 | box 侧使用 face/edge/corner feature，球沿面滑动时 warm start 更稳定 | feature 边界附近仍可能切换 |
 | 18 | Contact impulse debug overlay | 让 warm start 和 friction solver 的实际输出可观察 | `GdiMixedShapes` contact 标签显示 `jn`/`jt`，并用橙色箭头显示切向冲量方向 | 还没有参数热调节和每接触点历史曲线 |
-| 19 | Broadphase proxy cache + pair lifetime | 让 SAP 利用 temporal coherence，并为 sleeping/island 打基础 | `World` 复用 proxies，GDI 显示 pair lifetime、new/persist/removed 和 sort stats | 仍是单轴 SAP，没有 collision filtering |
+| 19 | Broadphase proxy cache + pair lifetime | 让 SAP 利用 temporal coherence，并为 sleeping/island 打基础 | `World` 复用 proxies，GDI 显示 pair lifetime、new/persist/removed 和 sort stats | 仍是单轴 SAP |
 | 20 | IslandBuilder + sleeping | 跳过稳定静止 island，并为 per-island solver 做准备 | contact graph 可分组，sleeping island 跳过 gravity/solve/integration，awake contact 会唤醒整个 island | solver 仍是过滤 active contacts 的全局调用，还不是完整 per-island solve loop |
 | 21 | GDI material tuning | 需要快速判断穿透、滑动、弹跳是物理问题还是参数问题 | `GdiMixedShapes` 可用 `[`/`]` 调 friction scale、`-`/`+` 调 restitution scale，`0` 恢复默认；调节后重建当前场景 | 仍是 viewer 层全局 scale，不是 per-body/per-contact 材质编辑器 |
 | 22 | Contact-relative sleep check + penetration warning | 低摩擦场景需要区分真实穿透、视觉重叠和过早 sleep | sleep 判定加入 contact point 相对速度检查；`GdiMixedShapes` 对 `>0.02m` 深穿透用红色高亮 | 仍未解决 solver 的角度级位置修正和更严格的多接触耦合 |
-| 23 | Split velocity/position integration | 原流程先 impulse 后积分 gravity，长期支撑主要依赖 penalty | `World::step()` 先积分速度，再做 warm start/velocity impulse，最后积分位置；resting contact 能直接产生支撑冲量 | 仍是 penalty + sequential impulse + position correction 的混合管线 |
+| 23 | Split velocity/position integration | 原流程先 impulse 后积分 gravity，长期支撑主要依赖 penalty | `World::step()` 先积分速度，再做 warm start/velocity impulse，最后积分位置；resting contact 能直接产生支撑冲量 | 当时仍混合使用 penalty，后续阶段 33 已改为默认关闭 penalty |
+| 24 | Collision filtering / layer-mask | 让 broadphase 在 narrowphase 前剔除不需要碰撞的 pair | `RigidBody` 提供 layer/mask，SAP 和 plane pair 生成时执行双向过滤，GDI stats 显示 filtered pair 数 | 还没有 sensor/trigger 和 query-only 过滤策略 |
+| 25 | Capsule shape + analytic contacts | 增加常用圆滑角色/胶囊体 primitive | Capsule 支持 AABB、近似 inertia、sphere/capsule/plane/OBB 解析接触；capsule-plane 可生成双端点 manifold | capsule-box/capsule-capsule 初版仍是单接触点，未做稳定 feature id 细化 |
+| 26 | Capsule manifold + feature id | 提升 capsule 持续接触的 warm-start 稳定性 | capsule start/end/side feature id；capsule-box 贴面和 capsule-capsule 平行重叠可生成多点 manifold | capsule-box manifold 仍主要覆盖端点贴面，未做完整圆柱-面 clipping |
+| 27 | Capsule inertia + torque visualization | 让 capsule 的旋转响应和可观察性都更接近预期 | capsule inertia 加入半球质心偏移项；`GdiMixedShapes` 增加 Capsule Torque 场景，并绘制 capsule 轴线、径向线、表面条纹和端点 tick | 仍是均匀密度近似，不是非均匀密度或偏心质心模型 |
+| 28 | GDI debug projection | 纯 2D x-y 视图最适合接触调试，但有时需要观察 z 方向提示 | `GdiMixedShapes` 默认使用 x-y debug view；`P` 可切到 2.5D sketch projection。2.5D 下 box/capsule/sphere 都保留单主轮廓，box 只加轻量偏移阴影和 z 轴标记，避免被误读成变形长方体、管子、圆柱或重复 shape | 2.5D 只是绘制层草图，不是相机系统，也没有真实遮挡排序或透视投影 |
+| 29 | Constraint solver workspace + SI/PGS backend | 避免继续在 `ImpulseSolver.cpp` 中堆叠求解逻辑 | 新增 `SolverBody` 和 `ContactConstraint`；`ImpulseSolver` 变成 contacts 到 constraint workspace 的门面，当前 backend 仍是 Sequential Impulse / PGS，外部 API 和现有行为保持稳定 | 还没有 block solver、joint constraint，也还不是 per-island backend 调度 |
+| 30 | Split impulse | 直接位置修正容易和真实速度/角速度混在一起，也不利于后续统一约束框架 | `SolverBody` 增加 split pseudo velocity；`ImpulseSolver` 增加 `solveSplitImpulse()`；`World` 默认用 split impulse 做穿透修正，旧 PositionSolver 保留为 fallback | 仍是逐点 PGS，不是 block solver；深堆叠和强耦合接触仍可能需要更强求解器 |
+| 31 | SolverContext + per-island solve loop | 全局 active contact 数组不利于 ordering、并行和 joint graph 扩展 | `World` 构建 `SolverContext`，并逐 active/awake island 调度 penalty、velocity SI/PGS、split impulse 和 final cleanup；`WorldStats` 增加 island solve 计数 | 当前仍是串行 per-island；joint 还没有参与 island graph，也还没有 island-level parallelism |
+| 32 | Two-point normal block solver | 逐点 SI/PGS 对两点支撑的耦合收敛慢，容易出现支撑冲量分配不均 | 对合格的 box-plane / box-box face 两点 manifold 组装 2x2 法向有效质量矩阵，并枚举小 LCP 情况求非负累计法向冲量；GDI stats 显示 block solve 数 | 只覆盖两点法向，摩擦仍是逐点求解；更大 manifold、摩擦 cone 和 Dantzig/MLCP 后端还未实现 |
+| 33 | Static/dynamic friction + optional penalty | 默认接触响应应更依赖 impulse/split impulse，penalty 只作为实验辅助；低速和滑动摩擦也需要分开 | `Material` 增加 `staticFriction`/`dynamicFriction`；friction solver 先尝试静摩擦停止滑动，超限后用动摩擦 clamp；`WorldSettings` 增加 `penaltyForcesEnabled` 和 `penaltyForceScale`，默认关闭 penalty；GDI stats 显示 penalty contact 数 | 仍是单切向方向的 Coulomb 近似，没有 2D friction cone、block friction 或各向异性摩擦 |
+| 34 | Physics regression / stability tests | 只靠 GDI 肉眼观察很难判断 solver 改动是否破坏已有场景 | `MpeTests` 增加 headless stability metrics 和 sphere stack、box stack、capsule rest、mixed shapes 回归场景；自动检查 warmup 后最大穿透、最终速度、sleep 状态和 contact 数 | 阈值仍是工程回归阈值，不是严格物理正确性证明；复杂低摩擦堆叠仍需要更强 solver 才能根治 |
 
 ## 当前限制
 
-- 只有 sphere、plane、box。
-- 没有 capsule、mesh、convex hull。
+- 只有 sphere、plane、box、capsule。
+- 没有 mesh、convex hull。
 - 没有 GJK/EPA。
 - 没有连续碰撞检测，快速物体可能 tunneling。
-- 已有初版 sleeping 和 island management，但还没有 joints/constraints islands。
+- 已有初版 sleeping 和 per-island solver pipeline，但还没有 joints/constraints islands。
 - Broadphase 已有 proxy cache 和 pair lifetime，但仍是单轴 SAP。
-- 没有 collision layers / masks。
+- 已有 collision layer/mask，但还没有 sensor/trigger 和 query-only 过滤策略。
 - 没有 joints 或 constraints。
-- velocity solver 已可配置多次迭代，但还不是完整 block solver。
-- 旋转位置修正仍比较简化。
-- inertia 只支持当前内置 shape 的 local diagonal tensor。
+- velocity solver 已整理为 constraint workspace + SI/PGS backend，并有初版 split impulse、per-island 调度和两点法向 block solve；但还没有 joint constraint、block friction 或通用 MLCP 后端。
+- penalty force 默认关闭并作为可选辅助项保留；复杂堆叠仍可能需要更强的约束求解器，而不是重新依赖 penalty。
+- split impulse 已能通过伪角速度修正一部分旋转位置误差，但仍是逐点 PGS，不是完整 block/contact solver。
+- inertia 只支持当前内置 shape 的 local diagonal tensor，capsule inertia 仍是均匀密度近似模型；还没有自定义质心偏移和完整惯量张量。
 - raylib viewer 可能受 OpenGL/驱动环境影响。
 
 ## 推荐后续路线
 
 优先级建议：
 
-1. Per-island solver loop
-   把当前全局 solver 调用改为逐 island solve，为更稳定的 ordering、调试和后续并行做准备。
-
-2. Joint/constraint graph
+1. Joint/constraint graph
    让 island graph 不只来自 contacts，也包含 joints 和约束连接。
 
-3. Better debug tools
+2. Better debug tools
    在 GDI overlay 中继续加入 iteration/warm-start 参数热调节、每接触点历史曲线和非接触 candidate pair lifetime。
 
-4. Collision filtering
-   加入 layer/mask，让 broadphase 可以在进入 narrowphase 前过滤不需要碰撞的 pair。
+3. Block friction / friction cone refinement
+   当前摩擦仍是单切向标量约束。后续可以做 block friction，或者在 3D 场景中使用两个切向方向近似 friction cone。
 
-5. More shapes
-   推荐下一批是 capsule，然后再考虑 convex hull。
+4. Capsule manifold refinement
+   当前 capsule manifold 覆盖常见端点贴面和平行重叠。后续可以做更完整的 capsule-box 圆柱-面 clipping，以及 capsule 与 box edge 的双点/边特征匹配。
+
+5. MassProperties / center-of-mass offset
+   把质量、局部质心和局部惯量张量显式建模，为非均匀密度、偏心形状和更真实的 capsule/compound body 做准备。
 
 6. CCD
-   对 sphere 和 box 先做 conservative advancement 或 swept sphere，减少 tunneling。
+   对 sphere、capsule 和 box 先做 conservative advancement 或 swept sphere，减少 tunneling。
+
+7. Sensor/trigger/query filtering
+  在现有 layer/mask 基础上加入只检测不求解的 trigger，以及 ray/query 使用的独立过滤策略。
+
+8. More shapes
+   下一批可以考虑 convex hull，再往后才是 mesh collision。
 
 ## 本文档更新规则
 

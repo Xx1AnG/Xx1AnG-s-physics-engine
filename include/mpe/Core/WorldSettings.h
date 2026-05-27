@@ -10,6 +10,9 @@ struct WorldSettings {
     int positionIterations = 6;
     float positionCorrectionPercent = 0.8f;
     float positionPenetrationSlop = 0.001f;
+    bool splitImpulseEnabled = true;
+    bool penaltyForcesEnabled = false;
+    float penaltyForceScale = 1.0f;
     bool warmStarting = true;
     float warmStartScale = 0.85f;
     bool sleepingEnabled = true;

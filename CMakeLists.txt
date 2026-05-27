@@ -22,6 +22,7 @@ add_library(mpe
     src/Collision/Broadphase.cpp
     src/Collision/CollisionDetection.cpp
     src/Solver/PenaltySolver.cpp
+    src/Solver/ConstraintSolver.cpp
     src/Solver/ImpulseSolver.cpp
     src/Solver/PositionSolver.cpp
     src/Integration/SemiImplicitEuler.cpp

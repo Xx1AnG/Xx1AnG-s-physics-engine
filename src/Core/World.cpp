@@ -10,6 +10,7 @@
 #include "mpe/Solver/ImpulseSolver.h"
 #include "mpe/Solver/PenaltySolver.h"
 #include "mpe/Solver/PositionSolver.h"
+#include "mpe/Solver/SolverContext.h"
 
 namespace mpe {
 
@@ -25,6 +26,7 @@ WorldSettings sanitizeSettings(WorldSettings settings) {
     settings.positionCorrectionPercent =
         clampFloat(settings.positionCorrectionPercent, 0.0f, 1.0f);
     settings.positionPenetrationSlop = std::max(0.0f, settings.positionPenetrationSlop);
+    settings.penaltyForceScale = std::max(0.0f, settings.penaltyForceScale);
     settings.warmStartScale = clampFloat(settings.warmStartScale, 0.0f, 1.0f);
     settings.sleepLinearVelocityThreshold =
         std::max(0.0f, settings.sleepLinearVelocityThreshold);
@@ -36,11 +38,6 @@ WorldSettings sanitizeSettings(WorldSettings settings) {
 
 bool isDynamicBody(const RigidBody* body) {
     return body && !body->isStatic();
-}
-
-bool hasAwakeDynamicBody(const Contact& contact) {
-    return (isDynamicBody(contact.bodyA) && contact.bodyA->isAwake()) ||
-           (isDynamicBody(contact.bodyB) && contact.bodyB->isAwake());
 }
 
 Vec3 velocityAtContactPoint(const RigidBody* body, const Vec3& point) {
@@ -122,48 +119,30 @@ void World::step(float dt) {
     detectCachedContacts(contacts);
     m_stats.contacts = contacts.size();
     const std::vector<Island> islands = IslandBuilder().build(m_bodies, contacts);
-    const std::vector<Contact> activeContacts = prepareActiveIslandContacts(islands);
+    const std::vector<const Island*> activeIslands = prepareActiveIslands(islands);
+    const SolverContext solverContext{
+        dt,
+        SolverSettings::fromWorldSettings(m_settings),
+        m_impulseCache.get()
+    };
 
-    PenaltySolver penaltySolver;
-    penaltySolver.solve(activeContacts);
+    solvePenaltyIslands(activeIslands);
 
     for (const auto& body : m_bodies) {
         SemiImplicitEuler::integrateVelocities(*body, dt);
     }
 
-    // The impulse solver sees gravity and penalty velocity from this frame, so
-    // resting contacts can produce support impulses immediately.
-    ImpulseSolver impulseSolver;
-    if (m_settings.warmStarting) {
-        const ImpulseSolverStats impulseStats =
-            impulseSolver.solve(
-                activeContacts,
-                *m_impulseCache,
-                true,
-                m_settings.warmStartScale,
-                m_settings.velocityIterations);
-        m_stats.velocityIterations += impulseStats.iterations;
-        m_stats.velocityContacts += impulseStats.contacts;
-        m_stats.warmStartedContacts += impulseStats.warmStartedContacts;
-    } else {
-        const ImpulseSolverStats impulseStats =
-            impulseSolver.solve(activeContacts, m_settings.velocityIterations);
-        m_stats.velocityIterations += impulseStats.iterations;
-        m_stats.velocityContacts += impulseStats.contacts;
-    }
+    // The impulse solver sees gravity velocity from this frame, so resting
+    // contacts can produce support impulses immediately. Optional penalty
+    // forces are only an auxiliary path.
+    solveVelocityIslands(activeIslands, solverContext);
 
     for (const auto& body : m_bodies) {
         SemiImplicitEuler::integratePositions(*body, dt);
     }
 
-    solvePositionConstraints();
-
-    std::vector<Contact> postPositionContacts;
-    detectContacts(postPositionContacts);
-    const std::vector<Contact> activePostPositionContacts =
-        filterAwakeContacts(postPositionContacts);
-    m_stats.postPositionContacts = activePostPositionContacts.size();
-    impulseSolver.solve(activePostPositionContacts);
+    solvePositionConstraints(solverContext);
+    solvePostPositionVelocity(solverContext);
 
     updateSleepState(islands, dt);
     countAwakeAndSleepingBodies();
@@ -249,8 +228,8 @@ void World::applyGravity() {
     }
 }
 
-std::vector<Contact> World::prepareActiveIslandContacts(const std::vector<Island>& islands) {
-    std::vector<Contact> activeContacts;
+std::vector<const Island*> World::prepareActiveIslands(const std::vector<Island>& islands) {
+    std::vector<const Island*> activeIslands;
     m_stats.islands = islands.size();
 
     for (const Island& island : islands) {
@@ -279,13 +258,31 @@ std::vector<Contact> World::prepareActiveIslandContacts(const std::vector<Island
             body->wakeUp();
         }
 
-        activeContacts.insert(
-            activeContacts.end(),
-            island.contacts.begin(),
-            island.contacts.end());
+        activeIslands.push_back(&island);
     }
 
-    return activeContacts;
+    return activeIslands;
+}
+
+std::vector<const Island*> World::collectAwakeIslands(
+    const std::vector<Island>& islands) const {
+    std::vector<const Island*> awakeIslands;
+
+    for (const Island& island : islands) {
+        bool hasAwakeBody = false;
+        for (RigidBody* body : island.bodies) {
+            if (body && body->isAwake()) {
+                hasAwakeBody = true;
+                break;
+            }
+        }
+
+        if (hasAwakeBody) {
+            awakeIslands.push_back(&island);
+        }
+    }
+
+    return awakeIslands;
 }
 
 std::size_t World::detectContacts(std::vector<Contact>& contacts) const {
@@ -310,19 +307,6 @@ std::size_t World::detectCachedContacts(std::vector<Contact>& contacts) {
     return pairs.size();
 }
 
-std::vector<Contact> World::filterAwakeContacts(const std::vector<Contact>& contacts) const {
-    std::vector<Contact> activeContacts;
-    activeContacts.reserve(contacts.size());
-
-    for (const Contact& contact : contacts) {
-        if (hasAwakeDynamicBody(contact)) {
-            activeContacts.push_back(contact);
-        }
-    }
-
-    return activeContacts;
-}
-
 void World::copyBroadphaseStats() {
     if (!m_broadphaseCache) {
         return;
@@ -334,6 +318,7 @@ void World::copyBroadphaseStats() {
     m_stats.broadphaseProxyInsertions = broadphaseStats.proxyInsertions;
     m_stats.broadphaseProxyRemovals = broadphaseStats.proxyRemovals;
     m_stats.broadphaseFinitePairChecks = broadphaseStats.finitePairChecks;
+    m_stats.broadphaseFilteredPairs = broadphaseStats.filteredPairs;
     m_stats.broadphaseNewPairs = broadphaseStats.newPairs;
     m_stats.broadphasePersistentPairs = broadphaseStats.persistentPairs;
     m_stats.broadphaseRemovedPairs = broadphaseStats.removedPairs;
@@ -425,12 +410,58 @@ void World::countAwakeAndSleepingBodies() {
     }
 }
 
-void World::solvePositionConstraints() {
-    const PositionSolver positionSolver(
-        m_settings.positionCorrectionPercent,
-        m_settings.positionPenetrationSlop);
+void World::solvePenaltyIslands(const std::vector<const Island*>& islands) {
+    if (!m_settings.penaltyForcesEnabled || m_settings.penaltyForceScale <= 0.0f) {
+        return;
+    }
 
-    for (int i = 0; i < m_settings.positionIterations; ++i) {
+    const PenaltySolver penaltySolver(m_settings.penaltyForceScale);
+
+    for (const Island* island : islands) {
+        if (!island || island->contacts.empty()) {
+            continue;
+        }
+
+        m_stats.penaltyContacts += island->contacts.size();
+        penaltySolver.solve(island->contacts);
+    }
+}
+
+void World::solveVelocityIslands(const std::vector<const Island*>& islands,
+                                 const SolverContext& context) {
+    const ImpulseSolver impulseSolver;
+    bool ranAnySolver = false;
+
+    for (const Island* island : islands) {
+        if (!island || island->contacts.empty()) {
+            continue;
+        }
+
+        const ImpulseSolverStats impulseStats =
+            impulseSolver.solve(island->contacts, context);
+        if (impulseStats.iterations > 0 && impulseStats.contacts > 0) {
+            ranAnySolver = true;
+            ++m_stats.velocityIslandSolves;
+        }
+
+        m_stats.velocityContacts += impulseStats.contacts;
+        m_stats.velocityNormalBlockSolves += impulseStats.normalBlockSolves;
+        m_stats.warmStartedContacts += impulseStats.warmStartedContacts;
+    }
+
+    if (ranAnySolver) {
+        m_stats.velocityIterations +=
+            static_cast<std::size_t>(context.settings.velocityIterations);
+    }
+}
+
+void World::solvePositionConstraints(const SolverContext& context) {
+    const PositionSolver positionSolver(
+        context.settings.positionCorrectionPercent,
+        context.settings.positionPenetrationSlop);
+    const ImpulseSolver splitImpulseSolver;
+
+    for (int i = 0; i < context.settings.positionIterations; ++i) {
         std::vector<Contact> contacts;
         detectContacts(contacts);
 
@@ -439,9 +470,56 @@ void World::solvePositionConstraints() {
         }
 
         ++m_stats.positionIterations;
-        const std::vector<Contact> activeContacts = filterAwakeContacts(contacts);
-        m_stats.positionContacts += activeContacts.size();
-        positionSolver.solve(activeContacts);
+        const std::vector<Island> islands = IslandBuilder().build(m_bodies, contacts);
+        const std::vector<const Island*> awakeIslands = collectAwakeIslands(islands);
+
+        for (const Island* island : awakeIslands) {
+            if (!island || island->contacts.empty()) {
+                continue;
+            }
+
+            m_stats.positionContacts += island->contacts.size();
+
+            if (context.settings.splitImpulseEnabled) {
+                const ImpulseSolverStats splitStats =
+                    splitImpulseSolver.solveSplitImpulse(island->contacts, context, 1);
+                if (splitStats.iterations > 0 && splitStats.contacts > 0) {
+                    ++m_stats.positionIslandSolves;
+                }
+            } else {
+                positionSolver.solve(island->contacts);
+                ++m_stats.positionIslandSolves;
+            }
+        }
+    }
+}
+
+void World::solvePostPositionVelocity(const SolverContext& context) {
+    (void)context;
+
+    std::vector<Contact> postPositionContacts;
+    detectContacts(postPositionContacts);
+
+    if (postPositionContacts.empty()) {
+        return;
+    }
+
+    const std::vector<Island> islands =
+        IslandBuilder().build(m_bodies, postPositionContacts);
+    const std::vector<const Island*> awakeIslands = collectAwakeIslands(islands);
+    const ImpulseSolver impulseSolver;
+
+    for (const Island* island : awakeIslands) {
+        if (!island || island->contacts.empty()) {
+            continue;
+        }
+
+        m_stats.postPositionContacts += island->contacts.size();
+        const ImpulseSolverStats impulseStats = impulseSolver.solve(island->contacts);
+        if (impulseStats.iterations > 0 && impulseStats.contacts > 0) {
+            ++m_stats.postPositionIslandSolves;
+        }
+        m_stats.postPositionNormalBlockSolves += impulseStats.normalBlockSolves;
     }
 }
 

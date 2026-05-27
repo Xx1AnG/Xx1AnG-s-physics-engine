@@ -199,6 +199,22 @@ struct Segment {
     Vec3 end;
 };
 
+struct SegmentClosestPoints {
+    Vec3 pointA;
+    Vec3 pointB;
+    float parameterA = 0.0f;
+    float parameterB = 0.0f;
+};
+
+struct SegmentPoint {
+    Vec3 point;
+    float parameter = 0.0f;
+};
+
+constexpr int kCapsuleStartFeature = 0;
+constexpr int kCapsuleEndFeature = 1;
+constexpr int kCapsuleSideFeature = 2;
+
 int boxEdgeId(int edgeAxis, const Vec3& localPointOnEdge) {
     const int firstFixedAxis = edgeAxis == 0 ? 1 : 0;
     const int secondFixedAxis = edgeAxis == 2 ? 1 : 2;
@@ -580,10 +596,8 @@ int boxSupportEdgeIdAgainstNormal(const RigidBody& boxBody,
     return boxEdgeId(edgeAxis, localPointOnEdge);
 }
 
-void closestPointsBetweenSegments(const Segment& segmentA,
-                                  const Segment& segmentB,
-                                  Vec3& outPointA,
-                                  Vec3& outPointB) {
+SegmentClosestPoints closestPointsBetweenSegmentsWithParameters(const Segment& segmentA,
+                                                                const Segment& segmentB) {
     constexpr float epsilon = 0.000001f;
     const Vec3 directionA = segmentA.end - segmentA.start;
     const Vec3 directionB = segmentB.end - segmentB.start;
@@ -595,9 +609,7 @@ void closestPointsBetweenSegments(const Segment& segmentA,
     float parameterB = 0.0f;
 
     if (lengthA <= epsilon && lengthB <= epsilon) {
-        outPointA = segmentA.start;
-        outPointB = segmentB.start;
-        return;
+        return SegmentClosestPoints{segmentA.start, segmentB.start, 0.0f, 0.0f};
     }
 
     if (lengthA <= epsilon) {
@@ -617,6 +629,14 @@ void closestPointsBetweenSegments(const Segment& segmentA,
                     clampFloat((axisDot * projectionB - projectionA * lengthB) / denominator,
                                0.0f,
                                1.0f);
+            } else {
+                const float bStartOnA = (segmentB.start - segmentA.start).dot(directionA) / lengthA;
+                const float bEndOnA = (segmentB.end - segmentA.start).dot(directionA) / lengthA;
+                const float overlapMin = std::max(0.0f, std::min(bStartOnA, bEndOnA));
+                const float overlapMax = std::min(1.0f, std::max(bStartOnA, bEndOnA));
+                if (overlapMax >= overlapMin) {
+                    parameterA = (overlapMin + overlapMax) * 0.5f;
+                }
             }
 
             parameterB = (axisDot * parameterA + projectionB) / lengthB;
@@ -631,8 +651,208 @@ void closestPointsBetweenSegments(const Segment& segmentA,
         }
     }
 
-    outPointA = segmentA.start + directionA * parameterA;
-    outPointB = segmentB.start + directionB * parameterB;
+    return SegmentClosestPoints{
+        segmentA.start + directionA * parameterA,
+        segmentB.start + directionB * parameterB,
+        parameterA,
+        parameterB
+    };
+}
+
+void closestPointsBetweenSegments(const Segment& segmentA,
+                                  const Segment& segmentB,
+                                  Vec3& outPointA,
+                                  Vec3& outPointB) {
+    const SegmentClosestPoints closest =
+        closestPointsBetweenSegmentsWithParameters(segmentA, segmentB);
+    outPointA = closest.pointA;
+    outPointB = closest.pointB;
+}
+
+Segment capsuleSegment(const RigidBody& capsuleBody, const CapsuleShape& capsule) {
+    const Vec3 axis = capsuleBody.getOrientation().rotate(Vec3(0.0f, 1.0f, 0.0f));
+    return Segment{
+        capsuleBody.getPosition() - axis * capsule.halfHeight,
+        capsuleBody.getPosition() + axis * capsule.halfHeight
+    };
+}
+
+SegmentPoint closestPointOnSegmentWithParameter(const Segment& segment, const Vec3& point) {
+    const Vec3 direction = segment.end - segment.start;
+    const float lengthSquared = direction.lengthSquared();
+    if (lengthSquared <= 0.000001f) {
+        return SegmentPoint{segment.start, 0.0f};
+    }
+
+    const float t = clampFloat((point - segment.start).dot(direction) / lengthSquared, 0.0f, 1.0f);
+    return SegmentPoint{segment.start + direction * t, t};
+}
+
+Vec3 closestPointOnSegment(const Segment& segment, const Vec3& point) {
+    return closestPointOnSegmentWithParameter(segment, point).point;
+}
+
+int capsuleFeatureAtParameter(float parameter) {
+    if (parameter <= 0.001f) {
+        return kCapsuleStartFeature;
+    }
+
+    if (parameter >= 0.999f) {
+        return kCapsuleEndFeature;
+    }
+
+    return kCapsuleSideFeature;
+}
+
+ContactFeature capsulePlaneFeature(float capsuleParameter) {
+    return ContactFeature{
+        ContactFeatureType::CapsulePlane,
+        capsuleFeatureAtParameter(capsuleParameter),
+        0,
+        -1,
+        -1
+    };
+}
+
+ContactFeature capsuleBoxFeature(float capsuleParameter, int boxFeature) {
+    return ContactFeature{
+        ContactFeatureType::CapsuleBox,
+        capsuleFeatureAtParameter(capsuleParameter),
+        boxFeature,
+        -1,
+        -1
+    };
+}
+
+ContactFeature capsuleCapsuleFeature(float parameterA, float parameterB) {
+    return ContactFeature{
+        ContactFeatureType::CapsuleCapsule,
+        capsuleFeatureAtParameter(parameterA),
+        capsuleFeatureAtParameter(parameterB),
+        -1,
+        -1
+    };
+}
+
+struct SegmentAabbClosestPoints {
+    Vec3 segmentPoint;
+    Vec3 boxPoint;
+    float distanceSquared = 0.0f;
+    float segmentT = 0.0f;
+};
+
+Vec3 clampPointToAabb(const Vec3& point, const Vec3& halfExtents) {
+    return Vec3(
+        clampFloat(point.x, -halfExtents.x, halfExtents.x),
+        clampFloat(point.y, -halfExtents.y, halfExtents.y),
+        clampFloat(point.z, -halfExtents.z, halfExtents.z));
+}
+
+float distanceSquaredToLocalAabb(const Vec3& point, const Vec3& halfExtents, Vec3& outClosestPoint) {
+    outClosestPoint = clampPointToAabb(point, halfExtents);
+    return (point - outClosestPoint).lengthSquared();
+}
+
+void addSegmentAabbBreakpoint(std::vector<float>& breakpoints, float value) {
+    if (value > 0.000001f && value < 0.999999f) {
+        breakpoints.push_back(value);
+    }
+}
+
+SegmentAabbClosestPoints closestPointsBetweenSegmentAndLocalAabb(const Segment& localSegment,
+                                                                 const Vec3& halfExtents) {
+    const Vec3 direction = localSegment.end - localSegment.start;
+    std::vector<float> breakpoints;
+    breakpoints.reserve(8);
+    breakpoints.push_back(0.0f);
+    breakpoints.push_back(1.0f);
+
+    for (int axis = 0; axis < 3; ++axis) {
+        const float axisDirection = component(direction, axis);
+        if (std::fabs(axisDirection) <= 0.000001f) {
+            continue;
+        }
+
+        const float start = component(localSegment.start, axis);
+        const float limit = component(halfExtents, axis);
+        addSegmentAabbBreakpoint(breakpoints, (-limit - start) / axisDirection);
+        addSegmentAabbBreakpoint(breakpoints, (limit - start) / axisDirection);
+    }
+
+    std::sort(breakpoints.begin(), breakpoints.end());
+    breakpoints.erase(
+        std::unique(breakpoints.begin(),
+                    breakpoints.end(),
+                    [](float a, float b) {
+                        return std::fabs(a - b) <= 0.000001f;
+                    }),
+        breakpoints.end());
+
+    SegmentAabbClosestPoints best;
+    best.distanceSquared = 3.402823466e+38f;
+
+    const auto evaluate = [&](float t) {
+        const Vec3 segmentPoint = localSegment.start + direction * t;
+        Vec3 boxPoint;
+        const float distanceSquared =
+            distanceSquaredToLocalAabb(segmentPoint, halfExtents, boxPoint);
+        const bool betterDistance = distanceSquared < best.distanceSquared - 0.000001f;
+        const bool betterTie =
+            std::fabs(distanceSquared - best.distanceSquared) <= 0.000001f &&
+            std::fabs(t - 0.5f) < std::fabs(best.segmentT - 0.5f);
+        if (betterDistance || betterTie) {
+            best.segmentPoint = segmentPoint;
+            best.boxPoint = boxPoint;
+            best.distanceSquared = distanceSquared;
+            best.segmentT = t;
+        }
+    };
+
+    for (float breakpoint : breakpoints) {
+        evaluate(breakpoint);
+    }
+
+    for (std::size_t i = 0; i + 1 < breakpoints.size(); ++i) {
+        const float minT = breakpoints[i];
+        const float maxT = breakpoints[i + 1];
+        if (maxT - minT <= 0.000001f) {
+            continue;
+        }
+
+        const float midT = (minT + maxT) * 0.5f;
+        evaluate(midT);
+        const Vec3 midPoint = localSegment.start + direction * midT;
+        float numerator = 0.0f;
+        float denominator = 0.0f;
+
+        for (int axis = 0; axis < 3; ++axis) {
+            const float value = component(midPoint, axis);
+            const float axisDirection = component(direction, axis);
+            const float limit = component(halfExtents, axis);
+            float bound = 0.0f;
+            bool active = false;
+
+            if (value < -limit) {
+                bound = -limit;
+                active = true;
+            } else if (value > limit) {
+                bound = limit;
+                active = true;
+            }
+
+            if (active) {
+                numerator += axisDirection * (component(localSegment.start, axis) - bound);
+                denominator += axisDirection * axisDirection;
+            }
+        }
+
+        if (denominator > 0.000001f) {
+            const float t = clampFloat(-numerator / denominator, minT, maxT);
+            evaluate(t);
+        }
+    }
+
+    return best;
 }
 
 void addUniqueContact(std::vector<Contact>& contacts, const Contact& contact) {
@@ -685,6 +905,202 @@ void appendBoxPlaneContacts(RigidBody& boxBody,
             -1
         };
         addUniqueContact(contacts, contact);
+    }
+
+    if (contacts.size() == firstContact) {
+        contacts.push_back(referenceContact);
+    }
+
+    normalizeContactWeights(contacts, firstContact);
+}
+
+void appendCapsulePlaneContacts(RigidBody& capsuleBody,
+                                RigidBody& planeBody,
+                                const Contact& referenceContact,
+                                std::vector<Contact>& contacts) {
+    const auto capsule = std::static_pointer_cast<CapsuleShape>(capsuleBody.getShape());
+    const auto plane = std::static_pointer_cast<PlaneShape>(planeBody.getShape());
+    const Segment segment = capsuleSegment(capsuleBody, *capsule);
+    const Vec3 endpoints[2] = {segment.start, segment.end};
+    const std::size_t firstContact = contacts.size();
+
+    for (int i = 0; i < 2; ++i) {
+        const float signedDistance = endpoints[i].dot(plane->normal) - plane->offset;
+        if (signedDistance >= capsule->radius) {
+            continue;
+        }
+
+        Contact contact = referenceContact;
+        contact.point = endpoints[i] - plane->normal * signedDistance;
+        contact.penetrationDepth = capsule->radius - signedDistance;
+        contact.feature = capsulePlaneFeature(static_cast<float>(i));
+        addUniqueContact(contacts, contact);
+    }
+
+    if (contacts.size() == firstContact) {
+        contacts.push_back(referenceContact);
+    }
+
+    normalizeContactWeights(contacts, firstContact);
+}
+
+bool capsuleEndpointBoxContact(RigidBody& capsuleBody,
+                               RigidBody& boxBody,
+                               const CapsuleShape& capsule,
+                               const BoxShape& box,
+                               const Vec3& localEndpoint,
+                               float endpointParameter,
+                               Contact& outContact) {
+    const Vec3 closestLocalPoint(
+        clampFloat(localEndpoint.x, -box.halfExtents.x, box.halfExtents.x),
+        clampFloat(localEndpoint.y, -box.halfExtents.y, box.halfExtents.y),
+        clampFloat(localEndpoint.z, -box.halfExtents.z, box.halfExtents.z));
+    const Vec3 delta = localEndpoint - closestLocalPoint;
+    const float distanceSquared = delta.lengthSquared();
+
+    Vec3 localNormal;
+    Vec3 contactLocalPoint = closestLocalPoint;
+    float penetrationDepth = 0.0f;
+
+    if (distanceSquared > 0.000001f) {
+        if (distanceSquared >= capsule.radius * capsule.radius) {
+            return false;
+        }
+
+        const float distance = std::sqrt(distanceSquared);
+        localNormal = delta / distance;
+        penetrationDepth = capsule.radius - distance;
+    } else {
+        const float overlapX = box.halfExtents.x - std::fabs(localEndpoint.x);
+        const float overlapY = box.halfExtents.y - std::fabs(localEndpoint.y);
+        const float overlapZ = box.halfExtents.z - std::fabs(localEndpoint.z);
+
+        localNormal = axisNormal(localEndpoint.x, Vec3(1.0f, 0.0f, 0.0f));
+        float nearestFaceDistance = overlapX;
+        contactLocalPoint = localEndpoint;
+        contactLocalPoint.x = localNormal.x * box.halfExtents.x;
+
+        if (overlapY < nearestFaceDistance) {
+            localNormal = axisNormal(localEndpoint.y, Vec3(0.0f, 1.0f, 0.0f));
+            nearestFaceDistance = overlapY;
+            contactLocalPoint = localEndpoint;
+            contactLocalPoint.y = localNormal.y * box.halfExtents.y;
+        }
+
+        if (overlapZ < nearestFaceDistance) {
+            localNormal = axisNormal(localEndpoint.z, Vec3(0.0f, 0.0f, 1.0f));
+            nearestFaceDistance = overlapZ;
+            contactLocalPoint = localEndpoint;
+            contactLocalPoint.z = localNormal.z * box.halfExtents.z;
+        }
+
+        penetrationDepth = capsule.radius + nearestFaceDistance;
+    }
+
+    outContact.bodyA = &capsuleBody;
+    outContact.bodyB = &boxBody;
+    outContact.point = boxLocalToWorld(boxBody, contactLocalPoint);
+    outContact.normal = boxBody.getOrientation().rotate(localNormal).normalized();
+    outContact.penetrationDepth = penetrationDepth;
+    outContact.feature =
+        capsuleBoxFeature(endpointParameter, boxFeatureAtClosestPoint(contactLocalPoint, box));
+    return true;
+}
+
+void appendCapsuleBoxContacts(RigidBody& capsuleBody,
+                              RigidBody& boxBody,
+                              const Contact& referenceContact,
+                              std::vector<Contact>& contacts) {
+    const auto capsule = std::static_pointer_cast<CapsuleShape>(capsuleBody.getShape());
+    const auto box = std::static_pointer_cast<BoxShape>(boxBody.getShape());
+    const Segment worldSegment = capsuleSegment(capsuleBody, *capsule);
+    const Segment localSegment{
+        worldToBoxLocal(boxBody, worldSegment.start),
+        worldToBoxLocal(boxBody, worldSegment.end)
+    };
+    const Vec3 localEndpoints[2] = {localSegment.start, localSegment.end};
+    const std::size_t firstContact = contacts.size();
+
+    for (int i = 0; i < 2; ++i) {
+        Contact contact;
+        if (capsuleEndpointBoxContact(
+                capsuleBody,
+                boxBody,
+                *capsule,
+                *box,
+                localEndpoints[i],
+                static_cast<float>(i),
+                contact)) {
+            addUniqueContact(contacts, contact);
+        }
+    }
+
+    if (contacts.size() == firstContact) {
+        contacts.push_back(referenceContact);
+    } else if (contacts.size() == firstContact + 1 &&
+               referenceContact.feature.featureA == kCapsuleSideFeature) {
+        addUniqueContact(contacts, referenceContact);
+    }
+
+    normalizeContactWeights(contacts, firstContact);
+}
+
+void appendCapsuleCapsuleContacts(RigidBody& bodyA,
+                                  RigidBody& bodyB,
+                                  const Contact& referenceContact,
+                                  std::vector<Contact>& contacts) {
+    const auto capsuleA = std::static_pointer_cast<CapsuleShape>(bodyA.getShape());
+    const auto capsuleB = std::static_pointer_cast<CapsuleShape>(bodyB.getShape());
+    const Segment segmentA = capsuleSegment(bodyA, *capsuleA);
+    const Segment segmentB = capsuleSegment(bodyB, *capsuleB);
+    const Vec3 directionA = segmentA.end - segmentA.start;
+    const Vec3 directionB = segmentB.end - segmentB.start;
+    const float lengthSquaredA = directionA.lengthSquared();
+    const float lengthSquaredB = directionB.lengthSquared();
+    const std::size_t firstContact = contacts.size();
+
+    if (lengthSquaredA > 0.000001f && lengthSquaredB > 0.000001f) {
+        const Vec3 axisA = directionA / std::sqrt(lengthSquaredA);
+        const Vec3 axisB = directionB / std::sqrt(lengthSquaredB);
+        if (std::fabs(axisA.dot(axisB)) > 0.98f) {
+            const float bStartOnA = (segmentB.start - segmentA.start).dot(directionA) / lengthSquaredA;
+            const float bEndOnA = (segmentB.end - segmentA.start).dot(directionA) / lengthSquaredA;
+            const float overlapMin = std::max(0.0f, std::min(bStartOnA, bEndOnA));
+            const float overlapMax = std::min(1.0f, std::max(bStartOnA, bEndOnA));
+
+            if (overlapMax >= overlapMin) {
+                const float parameters[2] = {overlapMin, overlapMax};
+                for (int i = 0; i < 2; ++i) {
+                    if (i == 1 && std::fabs(parameters[1] - parameters[0]) <= 0.001f) {
+                        continue;
+                    }
+
+                    const float parameterA = parameters[i];
+                    const Vec3 pointA = segmentA.start + directionA * parameterA;
+                    const SegmentPoint closestB =
+                        closestPointOnSegmentWithParameter(segmentB, pointA);
+                    const Vec3 delta = pointA - closestB.point;
+                    const float distanceSquared = delta.lengthSquared();
+                    const float radiusSum = capsuleA->radius + capsuleB->radius;
+                    if (distanceSquared >= radiusSum * radiusSum) {
+                        continue;
+                    }
+
+                    const float distance = std::sqrt(distanceSquared);
+                    const Vec3 normal =
+                        distance > 0.0001f ? delta / distance : referenceContact.normal;
+                    Contact contact = referenceContact;
+                    contact.point =
+                        (pointA - normal * capsuleA->radius +
+                         closestB.point + normal * capsuleB->radius) *
+                        0.5f;
+                    contact.normal = normal;
+                    contact.penetrationDepth = radiusSum - distance;
+                    contact.feature = capsuleCapsuleFeature(parameterA, closestB.parameter);
+                    addUniqueContact(contacts, contact);
+                }
+            }
+        }
     }
 
     if (contacts.size() == firstContact) {
@@ -1006,6 +1422,14 @@ bool detectContact(RigidBody& bodyA, RigidBody& bodyB, Contact& outContact) {
         return detectSphereBoxContact(bodyB, bodyA, outContact);
     }
 
+    if (typeA == ShapeType::Sphere && typeB == ShapeType::Capsule) {
+        return detectSphereCapsuleContact(bodyA, bodyB, outContact);
+    }
+
+    if (typeA == ShapeType::Capsule && typeB == ShapeType::Sphere) {
+        return detectSphereCapsuleContact(bodyB, bodyA, outContact);
+    }
+
     if (typeA == ShapeType::Box && typeB == ShapeType::Plane) {
         return detectBoxPlaneContact(bodyA, bodyB, outContact);
     }
@@ -1016,6 +1440,26 @@ bool detectContact(RigidBody& bodyA, RigidBody& bodyB, Contact& outContact) {
 
     if (typeA == ShapeType::Box && typeB == ShapeType::Box) {
         return detectBoxBoxContact(bodyA, bodyB, outContact);
+    }
+
+    if (typeA == ShapeType::Capsule && typeB == ShapeType::Plane) {
+        return detectCapsulePlaneContact(bodyA, bodyB, outContact);
+    }
+
+    if (typeA == ShapeType::Plane && typeB == ShapeType::Capsule) {
+        return detectCapsulePlaneContact(bodyB, bodyA, outContact);
+    }
+
+    if (typeA == ShapeType::Capsule && typeB == ShapeType::Box) {
+        return detectCapsuleBoxContact(bodyA, bodyB, outContact);
+    }
+
+    if (typeA == ShapeType::Box && typeB == ShapeType::Capsule) {
+        return detectCapsuleBoxContact(bodyB, bodyA, outContact);
+    }
+
+    if (typeA == ShapeType::Capsule && typeB == ShapeType::Capsule) {
+        return detectCapsuleCapsuleContact(bodyA, bodyB, outContact);
     }
 
     return false;
@@ -1041,6 +1485,46 @@ void detectContacts(RigidBody& bodyA, RigidBody& bodyB, std::vector<Contact>& co
         Contact contact;
         if (detectBoxPlaneContact(bodyB, bodyA, contact)) {
             appendBoxPlaneContacts(bodyB, bodyA, contact, contacts);
+        }
+        return;
+    }
+
+    if (typeA == ShapeType::Capsule && typeB == ShapeType::Plane) {
+        Contact contact;
+        if (detectCapsulePlaneContact(bodyA, bodyB, contact)) {
+            appendCapsulePlaneContacts(bodyA, bodyB, contact, contacts);
+        }
+        return;
+    }
+
+    if (typeA == ShapeType::Plane && typeB == ShapeType::Capsule) {
+        Contact contact;
+        if (detectCapsulePlaneContact(bodyB, bodyA, contact)) {
+            appendCapsulePlaneContacts(bodyB, bodyA, contact, contacts);
+        }
+        return;
+    }
+
+    if (typeA == ShapeType::Capsule && typeB == ShapeType::Box) {
+        Contact contact;
+        if (detectCapsuleBoxContact(bodyA, bodyB, contact)) {
+            appendCapsuleBoxContacts(bodyA, bodyB, contact, contacts);
+        }
+        return;
+    }
+
+    if (typeA == ShapeType::Box && typeB == ShapeType::Capsule) {
+        Contact contact;
+        if (detectCapsuleBoxContact(bodyB, bodyA, contact)) {
+            appendCapsuleBoxContacts(bodyB, bodyA, contact, contacts);
+        }
+        return;
+    }
+
+    if (typeA == ShapeType::Capsule && typeB == ShapeType::Capsule) {
+        Contact contact;
+        if (detectCapsuleCapsuleContact(bodyA, bodyB, contact)) {
+            appendCapsuleCapsuleContacts(bodyA, bodyB, contact, contacts);
         }
         return;
     }
@@ -1205,6 +1689,211 @@ bool detectSphereBoxContact(RigidBody& sphereBody, RigidBody& boxBody, Contact& 
         -1,
         -1
     };
+    return true;
+}
+
+bool detectSphereCapsuleContact(RigidBody& sphereBody,
+                                RigidBody& capsuleBody,
+                                Contact& outContact) {
+    if ((sphereBody.isStatic() && capsuleBody.isStatic()) ||
+        !sphereBody.getShape() ||
+        !capsuleBody.getShape()) {
+        return false;
+    }
+
+    if (sphereBody.getShape()->getType() != ShapeType::Sphere ||
+        capsuleBody.getShape()->getType() != ShapeType::Capsule) {
+        return false;
+    }
+
+    const auto sphere = std::static_pointer_cast<SphereShape>(sphereBody.getShape());
+    const auto capsule = std::static_pointer_cast<CapsuleShape>(capsuleBody.getShape());
+    const Segment segment = capsuleSegment(capsuleBody, *capsule);
+    const Vec3 sphereCenter = sphereBody.getPosition();
+    const SegmentPoint closest = closestPointOnSegmentWithParameter(segment, sphereCenter);
+    const Vec3 delta = sphereCenter - closest.point;
+    const float distanceSquared = delta.lengthSquared();
+    const float radiusSum = sphere->radius + capsule->radius;
+
+    if (distanceSquared >= radiusSum * radiusSum) {
+        return false;
+    }
+
+    const float distance = std::sqrt(distanceSquared);
+    const Vec3 fallback = sphereCenter - capsuleBody.getPosition();
+    const Vec3 normal =
+        distance > 0.0001f
+            ? delta / distance
+            : (fallback.lengthSquared() > 0.0001f ? fallback.normalized() : Vec3(1.0f, 0.0f, 0.0f));
+
+    outContact.bodyA = &sphereBody;
+    outContact.bodyB = &capsuleBody;
+    outContact.point =
+        (sphereCenter - normal * sphere->radius +
+         closest.point + normal * capsule->radius) *
+        0.5f;
+    outContact.normal = normal;
+    outContact.penetrationDepth = radiusSum - distance;
+    outContact.feature = ContactFeature{
+        ContactFeatureType::SphereCapsule,
+        0,
+        capsuleFeatureAtParameter(closest.parameter),
+        -1,
+        -1
+    };
+    return true;
+}
+
+bool detectCapsulePlaneContact(RigidBody& capsuleBody,
+                               RigidBody& planeBody,
+                               Contact& outContact) {
+    if (capsuleBody.isStatic() || !capsuleBody.getShape() || !planeBody.getShape()) {
+        return false;
+    }
+
+    if (capsuleBody.getShape()->getType() != ShapeType::Capsule ||
+        planeBody.getShape()->getType() != ShapeType::Plane) {
+        return false;
+    }
+
+    const auto capsule = std::static_pointer_cast<CapsuleShape>(capsuleBody.getShape());
+    const auto plane = std::static_pointer_cast<PlaneShape>(planeBody.getShape());
+    const Segment segment = capsuleSegment(capsuleBody, *capsule);
+    const float distanceA = segment.start.dot(plane->normal) - plane->offset;
+    const float distanceB = segment.end.dot(plane->normal) - plane->offset;
+    const bool useStart = distanceA <= distanceB;
+    const float signedDistance = useStart ? distanceA : distanceB;
+
+    if (signedDistance >= capsule->radius) {
+        return false;
+    }
+
+    const Vec3 capsulePoint = useStart ? segment.start : segment.end;
+    outContact.bodyA = &capsuleBody;
+    outContact.bodyB = &planeBody;
+    outContact.point = capsulePoint - plane->normal * signedDistance;
+    outContact.normal = plane->normal;
+    outContact.penetrationDepth = capsule->radius - signedDistance;
+    outContact.feature = capsulePlaneFeature(useStart ? 0.0f : 1.0f);
+    return true;
+}
+
+bool detectCapsuleBoxContact(RigidBody& capsuleBody,
+                             RigidBody& boxBody,
+                             Contact& outContact) {
+    if ((capsuleBody.isStatic() && boxBody.isStatic()) ||
+        !capsuleBody.getShape() ||
+        !boxBody.getShape()) {
+        return false;
+    }
+
+    if (capsuleBody.getShape()->getType() != ShapeType::Capsule ||
+        boxBody.getShape()->getType() != ShapeType::Box) {
+        return false;
+    }
+
+    const auto capsule = std::static_pointer_cast<CapsuleShape>(capsuleBody.getShape());
+    const auto box = std::static_pointer_cast<BoxShape>(boxBody.getShape());
+    const Segment worldSegment = capsuleSegment(capsuleBody, *capsule);
+    const Segment localSegment{
+        worldToBoxLocal(boxBody, worldSegment.start),
+        worldToBoxLocal(boxBody, worldSegment.end)
+    };
+    const SegmentAabbClosestPoints closest =
+        closestPointsBetweenSegmentAndLocalAabb(localSegment, box->halfExtents);
+
+    if (closest.distanceSquared >= capsule->radius * capsule->radius) {
+        return false;
+    }
+
+    Vec3 localNormal;
+    Vec3 contactLocalPoint = closest.boxPoint;
+    float penetrationDepth = 0.0f;
+
+    if (closest.distanceSquared > 0.000001f) {
+        const float distance = std::sqrt(closest.distanceSquared);
+        localNormal = (closest.segmentPoint - closest.boxPoint) / distance;
+        penetrationDepth = capsule->radius - distance;
+    } else {
+        const Vec3 local = closest.segmentPoint;
+        const float overlapX = box->halfExtents.x - std::fabs(local.x);
+        const float overlapY = box->halfExtents.y - std::fabs(local.y);
+        const float overlapZ = box->halfExtents.z - std::fabs(local.z);
+
+        localNormal = axisNormal(local.x, Vec3(1.0f, 0.0f, 0.0f));
+        float nearestFaceDistance = overlapX;
+        contactLocalPoint = local;
+        contactLocalPoint.x = localNormal.x * box->halfExtents.x;
+
+        if (overlapY < nearestFaceDistance) {
+            localNormal = axisNormal(local.y, Vec3(0.0f, 1.0f, 0.0f));
+            nearestFaceDistance = overlapY;
+            contactLocalPoint = local;
+            contactLocalPoint.y = localNormal.y * box->halfExtents.y;
+        }
+
+        if (overlapZ < nearestFaceDistance) {
+            localNormal = axisNormal(local.z, Vec3(0.0f, 0.0f, 1.0f));
+            nearestFaceDistance = overlapZ;
+            contactLocalPoint = local;
+            contactLocalPoint.z = localNormal.z * box->halfExtents.z;
+        }
+
+        penetrationDepth = capsule->radius + nearestFaceDistance;
+    }
+
+    const Vec3 normal = boxBody.getOrientation().rotate(localNormal).normalized();
+    outContact.bodyA = &capsuleBody;
+    outContact.bodyB = &boxBody;
+    outContact.point = boxLocalToWorld(boxBody, contactLocalPoint);
+    outContact.normal = normal;
+    outContact.penetrationDepth = penetrationDepth;
+    outContact.feature =
+        capsuleBoxFeature(closest.segmentT, boxFeatureAtClosestPoint(contactLocalPoint, *box));
+    return true;
+}
+
+bool detectCapsuleCapsuleContact(RigidBody& bodyA,
+                                 RigidBody& bodyB,
+                                 Contact& outContact) {
+    if ((bodyA.isStatic() && bodyB.isStatic()) || !bodyA.getShape() || !bodyB.getShape()) {
+        return false;
+    }
+
+    if (bodyA.getShape()->getType() != ShapeType::Capsule ||
+        bodyB.getShape()->getType() != ShapeType::Capsule) {
+        return false;
+    }
+
+    const auto capsuleA = std::static_pointer_cast<CapsuleShape>(bodyA.getShape());
+    const auto capsuleB = std::static_pointer_cast<CapsuleShape>(bodyB.getShape());
+    const SegmentClosestPoints closest = closestPointsBetweenSegmentsWithParameters(
+        capsuleSegment(bodyA, *capsuleA),
+        capsuleSegment(bodyB, *capsuleB));
+
+    const Vec3 delta = closest.pointA - closest.pointB;
+    const float distanceSquared = delta.lengthSquared();
+    const float radiusSum = capsuleA->radius + capsuleB->radius;
+    if (distanceSquared >= radiusSum * radiusSum) {
+        return false;
+    }
+
+    const float distance = std::sqrt(distanceSquared);
+    const Vec3 fallback = bodyA.getPosition() - bodyB.getPosition();
+    const Vec3 normal =
+        distance > 0.0001f
+            ? delta / distance
+            : (fallback.lengthSquared() > 0.0001f ? fallback.normalized() : Vec3(1.0f, 0.0f, 0.0f));
+
+    outContact.bodyA = &bodyA;
+    outContact.bodyB = &bodyB;
+    outContact.point =
+        (closest.pointA - normal * capsuleA->radius +
+         closest.pointB + normal * capsuleB->radius) *
+        0.5f;
+    outContact.normal = normal;
+    outContact.penetrationDepth = radiusSum - distance;
+    outContact.feature = capsuleCapsuleFeature(closest.parameterA, closest.parameterB);
     return true;
 }
 

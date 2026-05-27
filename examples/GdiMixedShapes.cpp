@@ -30,6 +30,7 @@ namespace {
 struct Demo {
     mpe::World world;
     std::vector<std::shared_ptr<mpe::RigidBody>> dynamicSpheres;
+    std::vector<std::shared_ptr<mpe::RigidBody>> dynamicCapsules;
     std::vector<std::shared_ptr<mpe::RigidBody>> dynamicBoxes;
     std::vector<std::shared_ptr<mpe::RigidBody>> staticBoxes;
     float simulationTime = 0.0f;
@@ -39,6 +40,9 @@ struct View {
     float pixelsPerMeter = 80.0f;
     float groundScreenY = 0.0f;
     float originScreenX = 0.0f;
+    float depthSkewX = 0.48f;
+    float depthSkewY = 0.30f;
+    bool oblique = true;
 };
 
 enum class SceneId {
@@ -47,10 +51,12 @@ enum class SceneId {
     SphereBox,
     BoxPlane,
     BoxBoxFace,
-    BoxBoxEdge
+    BoxBoxEdge,
+    Capsules,
+    CapsuleTorque
 };
 
-constexpr int kSceneCount = 6;
+constexpr int kSceneCount = 8;
 
 Demo g_demo;
 LARGE_INTEGER g_frequency{};
@@ -61,6 +67,7 @@ bool g_showDebugOverlay = true;
 bool g_showVelocities = false;
 bool g_showContactLabels = true;
 bool g_sleepingEnabled = true;
+bool g_useObliqueView = false;
 float g_frictionScale = 1.0f;
 float g_restitutionScale = 1.0f;
 SceneId g_sceneId = SceneId::Mixed;
@@ -87,6 +94,7 @@ mpe::Material tunedMaterial(float stiffness,
         damping,
         clampFloat(restitution * g_restitutionScale, 0.0f, 1.0f),
         std::max(0.0f, friction * g_frictionScale),
+        std::max(0.0f, friction * 0.75f * g_frictionScale),
         std::max(0.0f, rollingFriction * g_frictionScale));
 }
 
@@ -96,6 +104,30 @@ HBRUSH makeBrush(COLORREF color) {
 
 HPEN makePen(COLORREF color, int width = 1) {
     return CreatePen(PS_SOLID, width, color);
+}
+
+COLORREF adjustColor(COLORREF color, int delta) {
+    const int red = std::max(0, std::min(255, static_cast<int>(GetRValue(color)) + delta));
+    const int green = std::max(0, std::min(255, static_cast<int>(GetGValue(color)) + delta));
+    const int blue = std::max(0, std::min(255, static_cast<int>(GetBValue(color)) + delta));
+    return RGB(red, green, blue);
+}
+
+void fillPolygon(HDC backDc,
+                 POINT* points,
+                 int count,
+                 COLORREF fillColor,
+                 COLORREF outlineColor,
+                 int outlineWidth = 1) {
+    HBRUSH brush = makeBrush(fillColor);
+    HPEN pen = makePen(outlineColor, outlineWidth);
+    HGDIOBJ oldBrush = SelectObject(backDc, brush);
+    HGDIOBJ oldPen = SelectObject(backDc, pen);
+    Polygon(backDc, points, count);
+    SelectObject(backDc, oldPen);
+    SelectObject(backDc, oldBrush);
+    DeleteObject(pen);
+    DeleteObject(brush);
 }
 
 std::shared_ptr<mpe::RigidBody> makePlane(const mpe::Vec3& normal, float offset) {
@@ -133,6 +165,22 @@ std::shared_ptr<mpe::RigidBody> makeSphere(float radius,
         mass,
         position,
         velocity);
+}
+
+std::shared_ptr<mpe::RigidBody> makeCapsule(float radius,
+                                            float halfHeight,
+                                            float mass,
+                                            const mpe::Vec3& position,
+                                            const mpe::Vec3& velocity,
+                                            float angleRadians) {
+    auto body = std::make_shared<mpe::RigidBody>(
+        std::make_shared<mpe::CapsuleShape>(radius, halfHeight),
+        mass,
+        position,
+        velocity);
+    body->setOrientation(
+        mpe::Quat::fromAxisAngle(mpe::Vec3(0.0f, 0.0f, 1.0f), angleRadians));
+    return body;
 }
 
 mpe::WorldSettings makeDebugSettings() {
@@ -173,6 +221,23 @@ void addDynamicSphere(Demo& demo,
     sphere->setAngularDamping(0.02f);
     demo.world.addBody(sphere);
     demo.dynamicSpheres.push_back(sphere);
+}
+
+void addDynamicCapsule(Demo& demo,
+                       float radius,
+                       float halfHeight,
+                       float mass,
+                       const mpe::Vec3& position,
+                       const mpe::Vec3& velocity,
+                       float angleRadians,
+                       const mpe::Vec3& angularVelocity) {
+    auto capsule = makeCapsule(radius, halfHeight, mass, position, velocity, angleRadians);
+    capsule->setAngularVelocity(angularVelocity);
+    capsule->setMaterial(tunedMaterial(10500.0f, 82.0f, 0.10f, 0.58f, 0.035f));
+    capsule->setLinearDamping(0.018f);
+    capsule->setAngularDamping(0.018f);
+    demo.world.addBody(capsule);
+    demo.dynamicCapsules.push_back(capsule);
 }
 
 void addDynamicBox(Demo& demo,
@@ -334,6 +399,102 @@ Demo createBoxBoxEdgeScene() {
     return demo;
 }
 
+Demo createCapsuleScene() {
+    Demo demo;
+
+    demo.world.setSettings(makeDebugSettings());
+    addGround(demo);
+    addStaticBox(demo, mpe::Vec3(1.55f, 0.18f, 0.65f), mpe::Vec3(-2.2f, 0.88f, 0.0f), -0.25f);
+    addStaticBox(demo, mpe::Vec3(1.25f, 0.20f, 0.65f), mpe::Vec3(1.25f, 1.15f, 0.0f), 0.18f);
+    addStaticBox(demo, mpe::Vec3(0.24f, 0.76f, 0.65f), mpe::Vec3(3.75f, 0.76f, 0.0f), 0.0f);
+
+    addDynamicCapsule(demo,
+                      0.24f,
+                      0.78f,
+                      1.2f,
+                      mpe::Vec3(-2.55f, 4.8f, 0.0f),
+                      mpe::Vec3(0.50f, 0.0f, 0.0f),
+                      0.95f,
+                      mpe::Vec3(0.0f, 0.0f, -0.45f));
+    addDynamicCapsule(demo,
+                      0.22f,
+                      0.64f,
+                      1.0f,
+                      mpe::Vec3(0.15f, 5.45f, 0.0f),
+                      mpe::Vec3(0.10f, 0.0f, 0.0f),
+                      1.55f,
+                      mpe::Vec3(0.0f, 0.0f, 0.22f));
+    addDynamicCapsule(demo,
+                      0.28f,
+                      0.58f,
+                      1.1f,
+                      mpe::Vec3(1.55f, 6.15f, 0.0f),
+                      mpe::Vec3(-0.18f, 0.0f, 0.0f),
+                      -0.05f,
+                      mpe::Vec3(0.0f, 0.0f, -0.18f));
+
+    addDynamicSphere(demo, 0.34f, 0.8f, mpe::Vec3(-0.85f, 4.35f, 0.0f), mpe::Vec3(0.45f, 0.0f, 0.0f));
+    addDynamicBox(demo,
+                  mpe::Vec3(0.42f, 0.32f, 0.55f),
+                  1.0f,
+                  mpe::Vec3(2.75f, 4.85f, 0.0f),
+                  mpe::Vec3(-0.45f, 0.0f, 0.0f),
+                  0.35f,
+                  mpe::Vec3(0.0f, 0.0f, -0.35f));
+
+    return demo;
+}
+
+Demo createCapsuleTorqueScene() {
+    Demo demo;
+
+    mpe::WorldSettings settings = makeDebugSettings();
+    settings.velocityIterations = 20;
+    settings.positionIterations = 14;
+    settings.warmStartScale = 0.9f;
+    demo.world.setSettings(settings);
+
+    addGround(demo);
+
+    addStaticBox(demo, mpe::Vec3(1.45f, 0.16f, 0.65f), mpe::Vec3(-2.25f, 1.0f, 0.0f), -0.34f);
+    addStaticBox(demo, mpe::Vec3(0.18f, 0.82f, 0.65f), mpe::Vec3(-0.25f, 0.82f, 0.0f), 0.0f);
+    addStaticBox(demo, mpe::Vec3(1.25f, 0.18f, 0.65f), mpe::Vec3(1.75f, 0.95f, 0.0f), 0.28f);
+    addStaticBox(demo, mpe::Vec3(0.20f, 0.70f, 0.65f), mpe::Vec3(3.75f, 0.70f, 0.0f), 0.0f);
+
+    addDynamicCapsule(demo,
+                      0.22f,
+                      1.10f,
+                      0.9f,
+                      mpe::Vec3(-3.55f, 4.15f, 0.0f),
+                      mpe::Vec3(1.45f, 0.0f, 0.0f),
+                      0.80f,
+                      mpe::Vec3(0.0f, 0.0f, -0.10f));
+    addDynamicCapsule(demo,
+                      0.24f,
+                      0.82f,
+                      1.0f,
+                      mpe::Vec3(0.65f, 5.4f, 0.0f),
+                      mpe::Vec3(-0.65f, 0.0f, 0.0f),
+                      -0.75f,
+                      mpe::Vec3(0.0f, 0.0f, 0.85f));
+    addDynamicCapsule(demo,
+                      0.18f,
+                      0.72f,
+                      0.7f,
+                      mpe::Vec3(2.45f, 4.9f, 0.0f),
+                      mpe::Vec3(-1.0f, 0.0f, 0.0f),
+                      1.25f,
+                      mpe::Vec3(0.0f, 0.0f, -1.1f));
+
+    addDynamicSphere(demo,
+                     0.30f,
+                     0.7f,
+                     mpe::Vec3(-1.05f, 3.65f, 0.0f),
+                     mpe::Vec3(0.65f, 0.0f, 0.0f));
+
+    return demo;
+}
+
 const char* sceneName(SceneId sceneId) {
     switch (sceneId) {
     case SceneId::Mixed:
@@ -348,6 +509,10 @@ const char* sceneName(SceneId sceneId) {
         return "Box-Box Face";
     case SceneId::BoxBoxEdge:
         return "Box-Box Edge";
+    case SceneId::Capsules:
+        return "Capsules";
+    case SceneId::CapsuleTorque:
+        return "Capsule Torque";
     default:
         return "Unknown";
     }
@@ -365,6 +530,10 @@ Demo createDemo() {
         return createBoxBoxFaceScene();
     case SceneId::BoxBoxEdge:
         return createBoxBoxEdgeScene();
+    case SceneId::Capsules:
+        return createCapsuleScene();
+    case SceneId::CapsuleTorque:
+        return createCapsuleTorqueScene();
     case SceneId::Mixed:
     default:
         return createMixedScene();
@@ -417,6 +586,12 @@ void wakeDemoBodies() {
         }
     }
 
+    for (const auto& body : g_demo.dynamicCapsules) {
+        if (body) {
+            body->wakeUp();
+        }
+    }
+
     for (const auto& body : g_demo.dynamicBoxes) {
         if (body) {
             body->wakeUp();
@@ -440,13 +615,19 @@ View makeView(const RECT& clientRect) {
     view.pixelsPerMeter = std::max(52.0f, static_cast<float>(height - 145) / 7.4f);
     view.groundScreenY = static_cast<float>(height - 74);
     view.originScreenX = static_cast<float>(width) * 0.5f;
+    view.oblique = g_useObliqueView;
     return view;
 }
 
 POINT worldToScreen(const mpe::Vec3& position, const View& view) {
+    const float projectedX =
+        position.x + (view.oblique ? position.z * view.depthSkewX : 0.0f);
+    const float projectedY =
+        position.y + (view.oblique ? position.z * view.depthSkewY : 0.0f);
+
     POINT point{};
-    point.x = static_cast<LONG>(view.originScreenX + position.x * view.pixelsPerMeter);
-    point.y = static_cast<LONG>(view.groundScreenY - position.y * view.pixelsPerMeter);
+    point.x = static_cast<LONG>(view.originScreenX + projectedX * view.pixelsPerMeter);
+    point.y = static_cast<LONG>(view.groundScreenY - projectedY * view.pixelsPerMeter);
     return point;
 }
 
@@ -560,18 +741,48 @@ void drawGridAndGround(HDC backDc, const RECT& clientRect, const View& view) {
         MoveToEx(backDc, x, 112, nullptr);
         LineTo(backDc, x, height);
     }
+
+    if (view.oblique) {
+        HPEN depthGridPen = makePen(RGB(202, 211, 214));
+        SelectObject(backDc, depthGridPen);
+        for (int i = -5; i <= 5; ++i) {
+            const mpe::Vec3 nearPoint(static_cast<float>(i), 0.0f, -1.25f);
+            const mpe::Vec3 farPoint(static_cast<float>(i), 0.0f, 1.25f);
+            const POINT nearScreen = worldToScreen(nearPoint, view);
+            const POINT farScreen = worldToScreen(farPoint, view);
+            MoveToEx(backDc, nearScreen.x, nearScreen.y, nullptr);
+            LineTo(backDc, farScreen.x, farScreen.y);
+        }
+        SelectObject(backDc, gridPen);
+        DeleteObject(depthGridPen);
+    }
+
     SelectObject(backDc, oldPen);
     DeleteObject(gridPen);
 
-    RECT groundRect{0, static_cast<LONG>(view.groundScreenY), static_cast<LONG>(width), static_cast<LONG>(height)};
+    const POINT frontGround = worldToScreen(mpe::Vec3(0.0f, 0.0f, view.oblique ? -1.25f : 0.0f), view);
+    RECT groundRect{0, static_cast<LONG>(frontGround.y), static_cast<LONG>(width), static_cast<LONG>(height)};
     HBRUSH groundBrush = makeBrush(RGB(92, 132, 94));
     FillRect(backDc, &groundRect, groundBrush);
     DeleteObject(groundBrush);
 
+    if (view.oblique) {
+        const float xMin = -view.originScreenX / view.pixelsPerMeter - 2.0f;
+        const float xMax =
+            (static_cast<float>(width) - view.originScreenX) / view.pixelsPerMeter + 2.0f;
+        POINT groundTop[4] = {
+            worldToScreen(mpe::Vec3(xMin, 0.0f, -1.25f), view),
+            worldToScreen(mpe::Vec3(xMax, 0.0f, -1.25f), view),
+            worldToScreen(mpe::Vec3(xMax, 0.0f, 1.25f), view),
+            worldToScreen(mpe::Vec3(xMin, 0.0f, 1.25f), view)
+        };
+        fillPolygon(backDc, groundTop, 4, RGB(108, 151, 103), RGB(58, 96, 65), 1);
+    }
+
     HPEN groundPen = makePen(RGB(35, 68, 48), 4);
     oldPen = SelectObject(backDc, groundPen);
-    MoveToEx(backDc, 0, static_cast<int>(view.groundScreenY), nullptr);
-    LineTo(backDc, width, static_cast<int>(view.groundScreenY));
+    MoveToEx(backDc, 0, static_cast<int>(frontGround.y), nullptr);
+    LineTo(backDc, width, static_cast<int>(frontGround.y));
     SelectObject(backDc, oldPen);
     DeleteObject(groundPen);
 }
@@ -585,6 +796,36 @@ void drawBox(HDC backDc,
     const auto boxShape = std::static_pointer_cast<mpe::BoxShape>(body->getShape());
     const mpe::Vec3 center = body->getPosition();
     const mpe::Vec3 half = boxShape->halfExtents;
+
+    if (view.oblique) {
+        const std::array<mpe::Vec3, 4> localShadowCorners = {
+            mpe::Vec3(-half.x, -half.y, 0.0f),
+            mpe::Vec3(half.x, -half.y, 0.0f),
+            mpe::Vec3(half.x, half.y, 0.0f),
+            mpe::Vec3(-half.x, half.y, 0.0f)
+        };
+
+        const POINT centerScreen = worldToScreen(center, view);
+        const POINT depthScreen =
+            worldToScreen(center + body->getOrientation().rotate(mpe::Vec3(0.0f, 0.0f, half.z * 0.18f)), view);
+        const LONG depthDx = depthScreen.x - centerScreen.x;
+        const LONG depthDy = depthScreen.y - centerScreen.y;
+
+        POINT shadowCorners[4]{};
+        for (int i = 0; i < 4; ++i) {
+            const POINT base =
+                worldToScreen(center + body->getOrientation().rotate(localShadowCorners[i]), view);
+            shadowCorners[i] = {base.x + depthDx, base.y + depthDy};
+        }
+
+        fillPolygon(
+            backDc,
+            shadowCorners,
+            4,
+            adjustColor(fillColor, -42),
+            adjustColor(outlineColor, -24),
+            1);
+    }
 
     const std::array<mpe::Vec3, 4> localCorners = {
         mpe::Vec3(-half.x, -half.y, 0.0f),
@@ -616,6 +857,11 @@ void drawBox(HDC backDc,
             worldToScreen(center + body->getOrientation().rotate(mpe::Vec3(0.0f, half.y, 0.0f)), view);
         drawVector(backDc, screenCenter, localX, RGB(155, 50, 48), 3);
         drawVector(backDc, screenCenter, localY, RGB(42, 82, 155), 3);
+        if (view.oblique) {
+            const POINT localZ =
+                worldToScreen(center + body->getOrientation().rotate(mpe::Vec3(0.0f, 0.0f, half.z)), view);
+            drawVector(backDc, screenCenter, localZ, RGB(35, 125, 75), 3);
+        }
     }
 }
 
@@ -625,8 +871,77 @@ void drawSphere(HDC backDc,
                 COLORREF fillColor,
                 COLORREF outlineColor) {
     const auto sphereShape = std::static_pointer_cast<mpe::SphereShape>(body->getShape());
+    const float radiusMeters = sphereShape->radius;
+    const int radius = static_cast<int>(radiusMeters * view.pixelsPerMeter);
+
+    if (view.oblique) {
+        const mpe::Vec3 centerWorld = body->getPosition();
+        const POINT center = worldToScreen(centerWorld, view);
+
+        const int shadowWidth = std::max(2, static_cast<int>(static_cast<float>(radius) * 0.82f));
+        const int shadowHeight = std::max(1, static_cast<int>(static_cast<float>(radius) * 0.18f));
+        const POINT shadowCenter = worldToScreen(
+            centerWorld + mpe::Vec3(0.0f, -radiusMeters * 0.86f, -radiusMeters * 0.18f),
+            view);
+        HBRUSH shadowBrush = makeBrush(RGB(72, 101, 77));
+        HGDIOBJ oldBrush = SelectObject(backDc, shadowBrush);
+        HGDIOBJ oldPen = SelectObject(backDc, GetStockObject(NULL_PEN));
+        Ellipse(backDc,
+                shadowCenter.x - shadowWidth,
+                shadowCenter.y - shadowHeight,
+                shadowCenter.x + shadowWidth,
+                shadowCenter.y + shadowHeight);
+        SelectObject(backDc, oldPen);
+        SelectObject(backDc, oldBrush);
+        DeleteObject(shadowBrush);
+
+        auto fillEllipse = [&](int centerX,
+                               int centerY,
+                               int radiusX,
+                               int radiusY,
+                               COLORREF color) {
+            HBRUSH brush = makeBrush(color);
+            HGDIOBJ previousBrush = SelectObject(backDc, brush);
+            HGDIOBJ previousPen = SelectObject(backDc, GetStockObject(NULL_PEN));
+            Ellipse(backDc,
+                    centerX - radiusX,
+                    centerY - radiusY,
+                    centerX + radiusX,
+                    centerY + radiusY);
+            SelectObject(backDc, previousPen);
+            SelectObject(backDc, previousBrush);
+            DeleteObject(brush);
+        };
+
+        const POINT depthRimCenter =
+            worldToScreen(centerWorld + mpe::Vec3(0.0f, 0.0f, radiusMeters * 0.26f), view);
+        fillEllipse(
+            depthRimCenter.x,
+            depthRimCenter.y,
+            radius * 96 / 100,
+            radius * 96 / 100,
+            adjustColor(fillColor, -42));
+        fillEllipse(center.x, center.y, radius, radius, adjustColor(fillColor, -34));
+        fillEllipse(center.x - radius / 12, center.y - radius / 14, radius * 90 / 100, radius * 90 / 100, fillColor);
+        fillEllipse(center.x - radius / 5, center.y - radius / 5, radius * 56 / 100, radius * 50 / 100, adjustColor(fillColor, 30));
+        fillEllipse(center.x - radius / 3, center.y - radius / 3, radius * 22 / 100, radius * 16 / 100, adjustColor(fillColor, 72));
+
+        HBRUSH nullBrush = static_cast<HBRUSH>(GetStockObject(NULL_BRUSH));
+        HPEN rimPen = makePen(outlineColor, 2);
+        oldBrush = SelectObject(backDc, nullBrush);
+        oldPen = SelectObject(backDc, rimPen);
+        Ellipse(backDc, center.x - radius, center.y - radius, center.x + radius, center.y + radius);
+        SelectObject(backDc, oldPen);
+        SelectObject(backDc, oldBrush);
+        DeleteObject(rimPen);
+
+        const mpe::Vec3 spinPoint =
+            centerWorld + body->getOrientation().rotate(mpe::Vec3(radiusMeters, 0.0f, 0.0f));
+        drawVector(backDc, center, worldToScreen(spinPoint, view), adjustColor(outlineColor, -8), 2);
+        return;
+    }
+
     const POINT center = worldToScreen(body->getPosition(), view);
-    const int radius = static_cast<int>(sphereShape->radius * view.pixelsPerMeter);
 
     HBRUSH sphereBrush = makeBrush(fillColor);
     HPEN spherePen = makePen(outlineColor, 2);
@@ -639,12 +954,94 @@ void drawSphere(HDC backDc,
     DeleteObject(sphereBrush);
 
     const mpe::Vec3 spinPoint =
-        body->getPosition() + body->getOrientation().rotate(mpe::Vec3(sphereShape->radius, 0.0f, 0.0f));
+        body->getPosition() + body->getOrientation().rotate(mpe::Vec3(radiusMeters, 0.0f, 0.0f));
     drawVector(backDc, center, worldToScreen(spinPoint, view), outlineColor, 2);
+}
+
+void capsuleEndpointsWorld(const std::shared_ptr<mpe::RigidBody>& body,
+                           mpe::Vec3& outStart,
+                           mpe::Vec3& outEnd) {
+    const auto capsuleShape = std::static_pointer_cast<mpe::CapsuleShape>(body->getShape());
+    const mpe::Vec3 axis =
+        body->getOrientation().rotate(mpe::Vec3(0.0f, 1.0f, 0.0f));
+    outStart = body->getPosition() - axis * capsuleShape->halfHeight;
+    outEnd = body->getPosition() + axis * capsuleShape->halfHeight;
+}
+
+void drawCapsuleSilhouette(HDC backDc,
+                           const POINT& start,
+                           const POINT& end,
+                           int radius,
+                           COLORREF fillColor,
+                           COLORREF outlineColor,
+                           int outlineWidth) {
+    const float dx = static_cast<float>(end.x - start.x);
+    const float dy = static_cast<float>(end.y - start.y);
+    const float length = std::sqrt(dx * dx + dy * dy);
+
+    HBRUSH capsuleBrush = makeBrush(fillColor);
+    HPEN capsulePen = makePen(outlineColor, outlineWidth);
+    HGDIOBJ oldBrush = SelectObject(backDc, capsuleBrush);
+    HGDIOBJ oldPen = SelectObject(backDc, capsulePen);
+
+    if (length <= 0.001f) {
+        Ellipse(backDc, start.x - radius, start.y - radius, start.x + radius, start.y + radius);
+    } else {
+        const float px = -dy / length * static_cast<float>(radius);
+        const float py = dx / length * static_cast<float>(radius);
+        POINT bodyPolygon[4] = {
+            {static_cast<LONG>(start.x + px), static_cast<LONG>(start.y + py)},
+            {static_cast<LONG>(end.x + px), static_cast<LONG>(end.y + py)},
+            {static_cast<LONG>(end.x - px), static_cast<LONG>(end.y - py)},
+            {static_cast<LONG>(start.x - px), static_cast<LONG>(start.y - py)}
+        };
+        Polygon(backDc, bodyPolygon, 4);
+        Ellipse(backDc, start.x - radius, start.y - radius, start.x + radius, start.y + radius);
+        Ellipse(backDc, end.x - radius, end.y - radius, end.x + radius, end.y + radius);
+    }
+
+    SelectObject(backDc, oldPen);
+    SelectObject(backDc, oldBrush);
+    DeleteObject(capsulePen);
+    DeleteObject(capsuleBrush);
+}
+
+void drawCapsule(HDC backDc,
+                 const std::shared_ptr<mpe::RigidBody>& body,
+                 const View& view,
+                 COLORREF fillColor,
+                 COLORREF outlineColor) {
+    const auto capsuleShape = std::static_pointer_cast<mpe::CapsuleShape>(body->getShape());
+    mpe::Vec3 startWorld;
+    mpe::Vec3 endWorld;
+    capsuleEndpointsWorld(body, startWorld, endWorld);
+
+    const POINT start = worldToScreen(startWorld, view);
+    const POINT end = worldToScreen(endWorld, view);
+    const int radius = std::max(1, static_cast<int>(capsuleShape->radius * view.pixelsPerMeter));
+
+    drawCapsuleSilhouette(backDc, start, end, radius, fillColor, outlineColor, 2);
+
+    const mpe::Vec3 radialOffset =
+        body->getOrientation().rotate(mpe::Vec3(capsuleShape->radius, 0.0f, 0.0f));
+
+    const POINT center = worldToScreen(body->getPosition(), view);
+    drawVector(backDc, start, end, RGB(42, 82, 155), 3);
+    drawVector(backDc, center, worldToScreen(body->getPosition() + radialOffset * 0.95f, view), RGB(155, 50, 48), 3);
 }
 
 void drawVelocityOverlay(HDC backDc, const View& view) {
     for (const auto& body : g_demo.dynamicSpheres) {
+        if (body->getVelocity().lengthSquared() < 0.0025f) {
+            continue;
+        }
+
+        const POINT start = worldToScreen(body->getPosition(), view);
+        const POINT end = worldToScreen(body->getPosition() + body->getVelocity() * 0.30f, view);
+        drawArrow(backDc, start, end, RGB(10, 110, 60), 3);
+    }
+
+    for (const auto& body : g_demo.dynamicCapsules) {
         if (body->getVelocity().lengthSquared() < 0.0025f) {
             continue;
         }
@@ -679,6 +1076,14 @@ const char* featureTypeName(mpe::ContactFeatureType type) {
         return "SP";
     case mpe::ContactFeatureType::SphereBox:
         return "SB";
+    case mpe::ContactFeatureType::SphereCapsule:
+        return "SC";
+    case mpe::ContactFeatureType::CapsulePlane:
+        return "CP";
+    case mpe::ContactFeatureType::CapsuleBox:
+        return "CB";
+    case mpe::ContactFeatureType::CapsuleCapsule:
+        return "CC";
     case mpe::ContactFeatureType::BoxPlaneCorner:
         return "BPC";
     case mpe::ContactFeatureType::BoxBoxFace:
@@ -701,6 +1106,14 @@ COLORREF contactColor(mpe::ContactFeatureType type) {
         return RGB(94, 130, 34);
     case mpe::ContactFeatureType::SphereBox:
         return RGB(38, 114, 178);
+    case mpe::ContactFeatureType::SphereCapsule:
+        return RGB(50, 128, 160);
+    case mpe::ContactFeatureType::CapsulePlane:
+        return RGB(112, 126, 44);
+    case mpe::ContactFeatureType::CapsuleBox:
+        return RGB(92, 86, 176);
+    case mpe::ContactFeatureType::CapsuleCapsule:
+        return RGB(172, 92, 32);
     case mpe::ContactFeatureType::BoxPlaneCorner:
         return RGB(125, 92, 170);
     case mpe::ContactFeatureType::BoxBoxFace:
@@ -901,6 +1314,30 @@ void drawSceneBodies(HDC backDc, const View& view) {
             sleeping ? RGB(82, 92, 96) : sphereOutline[i % sphereOutline.size()]);
     }
 
+    const std::array<COLORREF, 4> capsuleFill = {
+        RGB(82, 163, 179),
+        RGB(218, 144, 68),
+        RGB(124, 146, 86),
+        RGB(158, 105, 166)
+    };
+
+    const std::array<COLORREF, 4> capsuleOutline = {
+        RGB(42, 100, 112),
+        RGB(124, 76, 37),
+        RGB(72, 88, 50),
+        RGB(91, 58, 104)
+    };
+
+    for (std::size_t i = 0; i < g_demo.dynamicCapsules.size(); ++i) {
+        const bool sleeping = g_demo.dynamicCapsules[i]->isSleeping();
+        drawCapsule(
+            backDc,
+            g_demo.dynamicCapsules[i],
+            view,
+            sleeping ? RGB(150, 160, 165) : capsuleFill[i % capsuleFill.size()],
+            sleeping ? RGB(82, 92, 96) : capsuleOutline[i % capsuleOutline.size()]);
+    }
+
     const std::array<COLORREF, 4> boxFill = {
         RGB(102, 122, 170),
         RGB(181, 104, 75),
@@ -936,35 +1373,43 @@ void drawTextOverlay(HDC backDc,
     SetTextColor(backDc, RGB(28, 34, 36));
 
     const char* title =
-        "GdiMixedShapes | 1-6 scene | R reset | Space pause | D debug | F labels | V velocity | S sleep | [] fric | -/+ rest | 0 tune";
+        "GdiMixedShapes | 1-8 scene | P view | R reset | Space pause | D debug | F labels | V velocity | S sleep | [] fric | -/+ rest | 0 tune";
     TextOutA(backDc, 16, 16, title, static_cast<int>(std::strlen(title)));
 
-    char status[192]{};
+    char status[224]{};
     std::snprintf(status,
                   sizeof(status),
-                  "scene %d/%d %s   t %.2fs   spheres %zu   boxes %zu   static boxes %zu%s",
+                  "scene %d/%d %s   t %.2fs   spheres %zu   capsules %zu   boxes %zu   static boxes %zu%s",
                   static_cast<int>(g_sceneId) + 1,
                   kSceneCount,
                   sceneName(g_sceneId),
                   g_demo.simulationTime,
                   g_demo.dynamicSpheres.size(),
+                  g_demo.dynamicCapsules.size(),
                   g_demo.dynamicBoxes.size(),
                   g_demo.staticBoxes.size(),
                   g_paused ? "   paused" : "");
     TextOutA(backDc, 16, 42, status, static_cast<int>(std::strlen(status)));
 
     const mpe::WorldStats& stats = g_demo.world.getStats();
-    char statsStatus[256]{};
+    char statsStatus[360]{};
     std::snprintf(statsStatus,
                   sizeof(statsStatus),
-                  "last step: pairs %zu   proxies %zu   contacts %zu   velI %zu   velC %zu   posI %zu   posC %zu   warm %zu   cache %zu",
+                  "last step: pairs %zu   proxies %zu   contacts %zu   pen %zu   velI %zu   velC %zu   vIsl %zu   blk %zu/%zu   posI %zu   posC %zu   pIsl %zu   post %zu/%zu   warm %zu   cache %zu",
                   stats.broadphasePairs,
                   stats.broadphaseProxies,
                   stats.contacts,
+                  stats.penaltyContacts,
                   stats.velocityIterations,
                   stats.velocityContacts,
+                  stats.velocityIslandSolves,
+                  stats.velocityNormalBlockSolves,
+                  stats.postPositionNormalBlockSolves,
                   stats.positionIterations,
                   stats.positionContacts,
+                  stats.positionIslandSolves,
+                  stats.postPositionContacts,
+                  stats.postPositionIslandSolves,
                   stats.warmStartedContacts,
                   stats.cachedImpulses);
     TextOutA(backDc, 16, 68, statsStatus, static_cast<int>(std::strlen(statsStatus)));
@@ -986,13 +1431,14 @@ void drawTextOverlay(HDC backDc,
         TextOutA(backDc, 16, 94, debugStatus, static_cast<int>(std::strlen(debugStatus)));
         SetTextColor(backDc, RGB(28, 34, 36));
 
-        char broadphaseStatus[192]{};
+        char broadphaseStatus[224]{};
         std::snprintf(broadphaseStatus,
                       sizeof(broadphaseStatus),
-                      "broadphase: new %zu   persist %zu   removed %zu   checks %zu   swaps %zu   max life %zu",
+                      "broadphase: new %zu   persist %zu   removed %zu   filtered %zu   checks %zu   swaps %zu   max life %zu",
                       stats.broadphaseNewPairs,
                       stats.broadphasePersistentPairs,
                       stats.broadphaseRemovedPairs,
+                      stats.broadphaseFilteredPairs,
                       stats.broadphaseFinitePairChecks,
                       stats.broadphaseSortSwaps,
                       stats.broadphaseMaxPairLifetime);
@@ -1014,7 +1460,8 @@ void drawTextOverlay(HDC backDc,
     char modeStatus[256]{};
     std::snprintf(modeStatus,
                   sizeof(modeStatus),
-                  "view: x-y side view, all demo bodies use z=0 lane   debug %s   labels %s   velocity %s   sleep %s   fric %.2fx   rest %.2fx",
+                  "view: %s, bodies centered on z=0 lane   debug %s   labels %s   velocity %s   sleep %s   fric %.2fx   rest %.2fx",
+                  g_useObliqueView ? "2.5D sketch projection" : "x-y debug view",
                   g_showDebugOverlay ? "on" : "off",
                   g_showContactLabels ? "on" : "off",
                   g_showVelocities ? "on" : "off",
@@ -1097,6 +1544,9 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         } else if (wParam == 'V') {
             g_showVelocities = !g_showVelocities;
             InvalidateRect(hwnd, nullptr, FALSE);
+        } else if (wParam == 'P') {
+            g_useObliqueView = !g_useObliqueView;
+            InvalidateRect(hwnd, nullptr, FALSE);
         } else if (wParam == 'S') {
             setSleepingEnabled(!g_sleepingEnabled);
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -1115,7 +1565,7 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         } else if (wParam == '0') {
             resetMaterialTuning();
             InvalidateRect(hwnd, nullptr, FALSE);
-        } else if (wParam >= '1' && wParam <= '6') {
+        } else if (wParam >= '1' && wParam <= '8') {
             selectScene(static_cast<SceneId>(wParam - '1'));
             InvalidateRect(hwnd, nullptr, FALSE);
         } else if (wParam == VK_RIGHT || wParam == VK_TAB) {

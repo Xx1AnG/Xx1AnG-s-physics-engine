@@ -33,6 +33,41 @@ Vec3 computeInertia(const Shape& shape, float mass) {
             (1.0f / 12.0f) * mass * (width * width + height * height));
     }
 
+    if (shape.getType() == ShapeType::Capsule) {
+        constexpr float pi = 3.14159265358979323846f;
+        const auto& capsule = static_cast<const CapsuleShape&>(shape);
+        const float radius = std::max(0.0f, capsule.radius);
+        const float halfHeight = std::max(0.0f, capsule.halfHeight);
+        if (radius <= 0.0f) {
+            return Vec3();
+        }
+
+        const float cylinderHeight = 2.0f * halfHeight;
+        const float cylinderVolume = pi * radius * radius * cylinderHeight;
+        const float sphereVolume = (4.0f / 3.0f) * pi * radius * radius * radius;
+        const float totalVolume = cylinderVolume + sphereVolume;
+        const float cylinderMass =
+            totalVolume > 0.0f ? mass * cylinderVolume / totalVolume : 0.0f;
+        const float sphereMass = mass - cylinderMass;
+        const float radiusSquared = radius * radius;
+        const float halfHeightSquared = halfHeight * halfHeight;
+        const float cylinderAxisInertia = 0.5f * cylinderMass * radiusSquared;
+        const float cylinderSideInertia =
+            (1.0f / 12.0f) * cylinderMass *
+            (3.0f * radiusSquared + cylinderHeight * cylinderHeight);
+        const float sphereInertia = 0.4f * sphereMass * radiusSquared;
+        const float capCenterOffsetInertia = sphereMass * halfHeightSquared;
+        // The combined hemispheres have centroids 3r/8 past each segment end.
+        const float hemisphereCentroidOffsetInertia = 0.75f * sphereMass * halfHeight * radius;
+
+        return Vec3(
+            cylinderSideInertia + sphereInertia + capCenterOffsetInertia +
+                hemisphereCentroidOffsetInertia,
+            cylinderAxisInertia + sphereInertia,
+            cylinderSideInertia + sphereInertia + capCenterOffsetInertia +
+                hemisphereCentroidOffsetInertia);
+    }
+
     return Vec3();
 }
 
@@ -70,6 +105,8 @@ RigidBody::RigidBody(std::shared_ptr<Shape> shape,
       m_invInertia(inverseInertia(m_inertia, isStatic || mass <= 0.0f)),
       m_isStatic(isStatic || mass <= 0.0f),
       m_isAwake(!(isStatic || mass <= 0.0f)),
+      m_collisionLayer(kDefaultCollisionLayer),
+      m_collisionMask(kAllCollisionLayers),
       m_shape(std::move(shape)),
       m_material(material) {}
 
@@ -265,6 +302,32 @@ const Material& RigidBody::getMaterial() const {
 
 void RigidBody::setMaterial(const Material& material) {
     m_material = material;
+}
+
+CollisionLayer RigidBody::getCollisionLayer() const {
+    return m_collisionLayer;
+}
+
+CollisionLayer RigidBody::getCollisionMask() const {
+    return m_collisionMask;
+}
+
+void RigidBody::setCollisionLayer(CollisionLayer layer) {
+    m_collisionLayer = layer;
+}
+
+void RigidBody::setCollisionMask(CollisionLayer mask) {
+    m_collisionMask = mask;
+}
+
+void RigidBody::setCollisionFilter(CollisionLayer layer, CollisionLayer mask) {
+    m_collisionLayer = layer;
+    m_collisionMask = mask;
+}
+
+bool RigidBody::canCollideWith(const RigidBody& other) const {
+    return (m_collisionMask & other.m_collisionLayer) != 0u &&
+           (other.m_collisionMask & m_collisionLayer) != 0u;
 }
 
 } // namespace mpe

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <memory>
 
 #include "mpe/Core/Material.h"
@@ -9,6 +10,11 @@
 #include "mpe/Math/Vec3.h"
 
 namespace mpe {
+
+using CollisionLayer = std::uint32_t;
+
+constexpr CollisionLayer kDefaultCollisionLayer = 0x00000001u;
+constexpr CollisionLayer kAllCollisionLayers = 0xffffffffu;
 
 class RigidBody {
 public:
@@ -62,6 +68,13 @@ public:
     const Material& getMaterial() const;
     void setMaterial(const Material& material);
 
+    CollisionLayer getCollisionLayer() const;
+    CollisionLayer getCollisionMask() const;
+    void setCollisionLayer(CollisionLayer layer);
+    void setCollisionMask(CollisionLayer mask);
+    void setCollisionFilter(CollisionLayer layer, CollisionLayer mask);
+    bool canCollideWith(const RigidBody& other) const;
+
 private:
     Vec3 m_position;
     Vec3 m_velocity;
@@ -78,6 +91,8 @@ private:
     Vec3 m_invInertia;
     bool m_isStatic;
     bool m_isAwake;
+    CollisionLayer m_collisionLayer;
+    CollisionLayer m_collisionMask;
     std::shared_ptr<Shape> m_shape;
     Material m_material;
 };

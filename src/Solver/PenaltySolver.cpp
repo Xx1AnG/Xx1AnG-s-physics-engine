@@ -24,6 +24,12 @@ Material combineMaterials(const RigidBody& bodyA, const RigidBody* bodyB) {
     combined.restitution = std::max(materialA.restitution, materialB.restitution);
     combined.friction = std::sqrt(std::max(0.0f, materialA.friction) *
                                   std::max(0.0f, materialB.friction));
+    combined.staticFriction =
+        std::sqrt(std::max(0.0f, materialA.staticFriction) *
+                  std::max(0.0f, materialB.staticFriction));
+    combined.dynamicFriction =
+        std::sqrt(std::max(0.0f, materialA.dynamicFriction) *
+                  std::max(0.0f, materialB.dynamicFriction));
     combined.rollingFriction =
         std::sqrt(std::max(0.0f, materialA.rollingFriction) *
                   std::max(0.0f, materialB.rollingFriction));
@@ -32,7 +38,14 @@ Material combineMaterials(const RigidBody& bodyA, const RigidBody* bodyB) {
 
 } // namespace
 
+PenaltySolver::PenaltySolver(float forceScale)
+    : m_forceScale(std::max(0.0f, forceScale)) {}
+
 void PenaltySolver::solve(const std::vector<Contact>& contacts) const {
+    if (m_forceScale <= 0.0f) {
+        return;
+    }
+
     for (const Contact& contact : contacts) {
         if (!contact.bodyA) {
             continue;
@@ -53,7 +66,8 @@ void PenaltySolver::solve(const std::vector<Contact>& contacts) const {
         const float dampingForce = material.damping * normalVelocity;
         const float totalForce = std::max(0.0f, normalForce - dampingForce);
 
-        const Vec3 force = contact.normal * (totalForce * contact.weight);
+        const Vec3 force =
+            contact.normal * (totalForce * contact.weight * m_forceScale);
         bodyA->applyForce(force);
         if (bodyB) {
             bodyB->applyForce(-force);

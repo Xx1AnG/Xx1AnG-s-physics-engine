@@ -373,17 +373,23 @@ void drawScene(HDC hdc, const RECT& clientRect) {
         TextOutA(backDc, 16, 68, debugStatus, static_cast<int>(std::strlen(debugStatus)));
 
         const mpe::WorldStats& stats = g_demo.world.getStats();
-        char statsStatus[256]{};
+        char statsStatus[360]{};
         std::snprintf(statsStatus,
                       sizeof(statsStatus),
-                      "last step: pairs %zu   contacts %zu   velI %zu   velC %zu   posI %zu   posC %zu   post %zu   warm %zu   cache %zu",
+                      "last step: pairs %zu   contacts %zu   pen %zu   velI %zu   velC %zu   vIsl %zu   blk %zu/%zu   posI %zu   posC %zu   pIsl %zu   post %zu/%zu   warm %zu   cache %zu",
                       stats.broadphasePairs,
                       stats.contacts,
+                      stats.penaltyContacts,
                       stats.velocityIterations,
                       stats.velocityContacts,
+                      stats.velocityIslandSolves,
+                      stats.velocityNormalBlockSolves,
+                      stats.postPositionNormalBlockSolves,
                       stats.positionIterations,
                       stats.positionContacts,
+                      stats.positionIslandSolves,
                       stats.postPositionContacts,
+                      stats.postPositionIslandSolves,
                       stats.warmStartedContacts,
                       stats.cachedImpulses);
         TextOutA(backDc, 16, 92, statsStatus, static_cast<int>(std::strlen(statsStatus)));

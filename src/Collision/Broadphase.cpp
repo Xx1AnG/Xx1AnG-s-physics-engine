@@ -18,6 +18,10 @@ bool isPlane(const RigidBody& body) {
     return body.getShape() && body.getShape()->getType() == ShapeType::Plane;
 }
 
+bool passesCollisionFilter(const RigidBody& bodyA, const RigidBody& bodyB) {
+    return bodyA.canCollideWith(bodyB);
+}
+
 Vec3 absVec3(const Vec3& value) {
     return Vec3(std::fabs(value.x), std::fabs(value.y), std::fabs(value.z));
 }
@@ -58,6 +62,24 @@ bool computeAABB(const RigidBody& body, AABB& outAABB) {
 
         outAABB.min = position - extents;
         outAABB.max = position + extents;
+        return true;
+    }
+
+    if (shape.getType() == ShapeType::Capsule) {
+        const auto& capsule = static_cast<const CapsuleShape&>(shape);
+        const Vec3 axis = body.getOrientation().rotate(Vec3(0.0f, 1.0f, 0.0f));
+        const Vec3 endpointA = position - axis * capsule.halfHeight;
+        const Vec3 endpointB = position + axis * capsule.halfHeight;
+        const Vec3 radius(capsule.radius, capsule.radius, capsule.radius);
+
+        outAABB.min = Vec3(
+            std::min(endpointA.x, endpointB.x),
+            std::min(endpointA.y, endpointB.y),
+            std::min(endpointA.z, endpointB.z)) - radius;
+        outAABB.max = Vec3(
+            std::max(endpointA.x, endpointB.x),
+            std::max(endpointA.y, endpointB.y),
+            std::max(endpointA.z, endpointB.z)) + radius;
         return true;
     }
 
@@ -193,6 +215,11 @@ std::vector<BodyPair> BroadphaseCache::computePairs(
             }
 
             if (isPlane(bodyA) || isPlane(bodyB)) {
+                if (!passesCollisionFilter(bodyA, bodyB)) {
+                    ++m_stats.filteredPairs;
+                    continue;
+                }
+
                 pairs.push_back(BodyPair{&bodyA, &bodyB});
                 ++m_stats.planePairs;
             }
@@ -250,6 +277,11 @@ std::vector<BodyPair> BroadphaseCache::computePairs(
             }
 
             if (proxyA.aabb.overlaps(proxyB.aabb)) {
+                if (!passesCollisionFilter(bodyA, bodyB)) {
+                    ++m_stats.filteredPairs;
+                    continue;
+                }
+
                 pairs.push_back(BodyPair{&bodyA, &bodyB});
             }
         }
