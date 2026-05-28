@@ -48,7 +48,7 @@ MyPhysicsEngine 当前目标不是追求完整商用物理引擎，而是逐步�
 | Sphere-OBB contact | 已实现 | `src/Collision/CollisionDetection.cpp` | 球和旋转盒接触 |
 | Sphere-capsule contact | 已实现 | `src/Collision/CollisionDetection.cpp` | 球心到 capsule 轴线段最近点 |
 | Capsule-plane contact | 已实现 | `src/Collision/CollisionDetection.cpp` | capsule 端点球和平面，`detectContacts` 可生成双端点 manifold |
-| Capsule-OBB contact | 已实现 | `src/Collision/CollisionDetection.cpp` | capsule 轴线段到 OBB 的最近点 |
+| Capsule-OBB contact | 已实现 | `src/Collision/CollisionDetection.cpp` | capsule 轴线段到 OBB 的最近点，贴面/贴边时可生成 clipped manifold |
 | Capsule-capsule contact | 已实现 | `src/Collision/CollisionDetection.cpp` | 两条 capsule 轴线段最近点 |
 | OBB-plane contact | 已实现 | `src/Collision/CollisionDetection.cpp` | 旋转盒和平面接触 |
 | OBB-OBB SAT | 已实现 | `src/Collision/CollisionDetection.cpp` | OBB 和 OBB 分离轴检测 |
@@ -299,7 +299,7 @@ Capsule feature id 当前使用三个拓扑槽：
 Sphere-capsule、capsule-box、capsule-capsule 都会把轴线最近点参数 `t` 映射到这些 feature id。平行 segment 最近点如果出现重叠区间，会优先选重叠中点，避免单点接触在端点 feature 上抖动。`detectContacts()` 额外生成：
 
 - capsule-plane：两个端点都穿透时生成两个 endpoint contacts。
-- capsule-box：端点球接触同一 box face 时生成两个 endpoint contacts；只有局部命中时保留单点 fallback。
+- capsule-box：side 对 box face 时优先把 capsule 轴线裁剪到 reference face 范围，生成两个 side-face contacts；side 对 box edge 且轴线近似平行时，裁剪 capsule 轴线和 box edge 的重叠区间，生成两个 side-edge contacts；corner 或局部命中场景仍保留 endpoint/fallback contact，并使用 box vertex/edge feature 保持稳定匹配。
 - capsule-capsule：平行且轴线投影重叠时，在重叠区间两端生成两个 contacts。
 
 可视化层里 `GdiMixedShapes` 对 capsule 额外绘制了长轴、径向轴、双侧表面条纹和端点 tick。这样做不是改变物理结果，而是让 capsule 的姿态变化更容易观察：如果接触点偏离质心，impulse solver 会通过 `cross(radius, impulse)` 改变角速度，条纹和径向轴会明显显示这种旋转。
@@ -395,6 +395,18 @@ Face clipping 的基本逻辑：
 
 Edge-edge fallback 用于最小分离轴来自两个边的 cross product 时。它取两条 support edge 的最近点，并用两最近点中点作为接触点。
 
+### Contact reduction / manifold quality
+
+`detectContacts()` 在每个 body pair 的 narrowphase 输出后都会做一次 manifold 后处理：
+
+1. 去掉近重复点，或者 exact same feature id 的重复点。
+2. 每个 pair 最多保留 4 个 contacts。
+3. 先保留 penetration 最深的点。
+4. 后续点按 contact normal 的 tangent plane 上的分散程度选择，尽量覆盖接触区域，而不是简单取前几个插入点。
+5. 重新归一化 `weight`，保证同一个 manifold 的总权重仍为 `1.0`。
+
+这个 reducer 不改变 broadphase，也不改变单点 `detectContact()`。它只影响 `detectContacts()` 生成的多点 manifold。目标是避免 clipping 或 corner fallback 在复杂姿态下产生过多、过近或顺序敏感的 contact rows，让 SI/PGS backend 看到更小、更稳定的约束集合。
+
 ## Persistent Contact Feature ID
 
 `ContactFeature` 是 warm starting 的稳定匹配键。它的目标是让缓存不再只依赖 contact point 的世界坐标，而是尽量依赖几何特征。
@@ -420,21 +432,23 @@ Edge-edge fallback 用于最小分离轴来自两个边的 cross product 时。�
 `ContactImpulseCache` 现在优先使用：
 
 ```text
-bodyA pointer
-bodyB pointer
+bodyA explicit id
+bodyB explicit id
 ContactFeature
 ```
 
 如果 contact 没有 feature id，才退回到旧方案：
 
 ```text
-bodyA pointer
-bodyB pointer
+bodyA explicit id
+bodyB explicit id
 quantized contact point
 quantized contact normal
 ```
 
 这一步的价值是：box-plane 的同一个角点即使世界坐标稍微移动，仍然可以命中上一帧缓存的 accumulated impulse。sphere-box 在同一个 face/edge/corner 上滑动时也能维持稳定 key。box-box edge-edge、corner fallback 和 face clipping manifold 也能更稳定地复用缓存。
+
+`RigidBody` 现在拥有运行期唯一的 `BodyId`，由构造时单调递增生成。solver 排序、warm-start cache 和 broadphase pair lifetime 都使用这个 id，而不是原来的 pointer address。`makeContactId()` 则把 body id 和 `ContactFeature` 合成单个 `ContactId`；没有 feature 的 contact 会退回到量化后的 point/normal。这个 id 主要用于调试、缓存和后续持久化接口的基础，不代表离线资产 id。
 
 当前局限：manifold reference face 如果在相邻帧切换，仍可能 miss；sphere-box 如果在 face/edge/corner 边界附近来回切换，仍可能出现 feature key 抖动。
 
@@ -604,6 +618,7 @@ Contact -> ContactConstraint -> SolverBody workspace -> SI/PGS backend -> write 
 
 当前 backend 包括：
 
+- stable contact ordering before constraint build
 - normal impulse
 - restitution
 - tangent friction impulse
@@ -612,6 +627,7 @@ Contact -> ContactConstraint -> SolverBody workspace -> SI/PGS backend -> write 
 - configurable velocity iterations
 - accumulated impulse / warm start cache
 - eligible two-point normal block solve
+- eligible two-point friction block solve
 
 有效质量分母大致为：
 
@@ -631,6 +647,16 @@ angularVelocity += I_world^-1 * cross(radius, impulse)
 
 当前默认值是 `8`。如果设置为 `0`，初始 velocity solve 会被跳过，但后续 integration、position correction 仍然会运行；penalty 只有在 `penaltyForcesEnabled` 打开时才会运行。
 
+### Stable contact ordering
+
+Solver 在把 `Contact` 转成 `ContactConstraint` 前，会先对 contact 指针做稳定排序：
+
+```text
+bodyA, bodyB, feature type, feature components, quantized point, quantized normal
+```
+
+这不会改变 broadphase、narrowphase 或 debug overlay 看到的 contact 列表，只影响 solver backend 的内部 row 顺序。目的不是让物理完全 deterministic，而是减少 candidate pair 顺序、manifold 生成顺序或 vector 插入顺序变化带来的 SI/PGS 求解差异。没有 feature id 的 contact 仍会退回到量化 point/normal 排序。
+
 ### Manifold Normal Block Solver
 
 单点 SI/PGS 会把一个 manifold 里的每个 contact 当成独立标量约束。这个方式简单，但对 box-plane、box-box face 这类两点支撑不够理想：一个接触点先被求解后会改变另一个接触点的速度，两个点之间的耦合只能靠多次迭代慢慢收敛。
@@ -646,7 +672,7 @@ angularVelocity += I_world^-1 * cross(radius, impulse)
 - `j1` / `j2` 是两个接触点的累计法向冲量。
 - 求解时枚举 2 点都 active、只第 1 点 active、只第 2 点 active、两点都 inactive 这几种小 LCP 情况，并保证冲量非负。
 
-这个 block path 只用于合格的两点 `BoxPlaneCorner` 和 `BoxBoxFace` manifold，并且要求两个点属于同一对 body、normal 足够一致、restitution 近似为 0、有效质量矩阵不退化。摩擦仍然按单点 contact row 求解，因为切向摩擦更依赖当前滑动方向，后续可以再单独升级为更完整的 friction cone 或 block friction。
+这个 block path 只用于合格的两点 `BoxPlaneCorner` 和 `BoxBoxFace` manifold，并且要求两个点属于同一对 body、normal 足够一致、restitution 近似为 0、有效质量矩阵不退化。
 
 这里故意没有替换整个 SI/PGS backend。它只是把最容易受益的“两点法向支撑”从标量行升级为 coupled solve，保持 warm start、island 调度、split impulse 和 debug stats 的结构不变。
 
@@ -674,6 +700,17 @@ abs(jt_desired) <= staticFriction * normalImpulse
 ```text
 [-dynamicFriction * normalImpulse, dynamicFriction * normalImpulse]
 ```
+
+对合格的两点 box-plane / box-box face manifold，solver 会复用 normal block 的 contact pair，选择一个共享 tangent direction，并建立 2x2 tangent effective mass：
+
+```text
+[Kt11 Kt12] [jt1] = -[vt1_free]
+[Kt21 Kt22] [jt2]   [vt2_free]
+```
+
+然后先用 static friction limit 做 bounded projected solve。如果两个接触点的残余切向速度都能被静摩擦限制压到阈值内，就保持静摩擦结果；否则改用 dynamic friction limit 再求一次。这样两个接触点的切向冲量会一起考虑角速度耦合，比逐点摩擦更适合平面支撑和 box face manifold。
+
+这个实现仍然是近似：当前只在一个共享 tangent 方向上求解，不是完整 3D friction cone，也没有把摩擦和法向一起做大型 MLCP。
 
 旧字段 `Material::friction` 仍保留，作为向后兼容的 dynamic friction alias。旧构造函数传入的 `frictionValue` 会同时写入 `staticFriction` 和 `dynamicFriction`，所以已有示例行为不会因为字段拆分突然改变。
 
@@ -770,8 +807,8 @@ Warm starting 的目的：持续接触每一帧都很相似。如果每帧都从
 当前 contact key：
 
 ```text
-bodyA pointer
-bodyB pointer
+bodyA explicit id
+bodyB explicit id
 ContactFeature, when available
 quantized contact point and normal fallback
 ```
@@ -881,12 +918,14 @@ dampingFactor = max(0, 1 - damping * dt)
 | `velocityContacts` | 速度级求解阶段处理过的 contact 总数 |
 | `velocityIslandSolves` | 速度级求解阶段实际求解过的 island 数 |
 | `velocityNormalBlockSolves` | 速度级求解阶段执行过的两点法向 block solve 数 |
+| `velocityFrictionBlockSolves` | 速度级求解阶段执行过的两点摩擦 block solve 数 |
 | `positionIterations` | 实际执行的位置修正迭代次数 |
 | `positionContacts` | 位置修正阶段处理过的 contact 总数 |
 | `positionIslandSolves` | 位置修正阶段实际求解过的 island 数 |
 | `postPositionContacts` | 位置修正后仍检测到的 contact 数 |
 | `postPositionIslandSolves` | 最后清理向内速度的 impulse pass 求解过的 island 数 |
 | `postPositionNormalBlockSolves` | 最后清理 impulse pass 执行过的两点法向 block solve 数 |
+| `postPositionFrictionBlockSolves` | 最后清理 impulse pass 执行过的两点摩擦 block solve 数 |
 | `warmStartedContacts` | 当前 step 中 warm start 命中的 contact 数 |
 | `cachedImpulses` | prune 后仍保留的 impulse cache entry 数 |
 | `islands` | 当前 step 构建出的 dynamic contact island 数 |
@@ -931,7 +970,7 @@ Windows 下推荐 GDI viewer，因为它不依赖 OpenGL：
 - broadphase pair lifetime in contact labels
 - broadphase proxy/new/persistent/removed/check/sort stats
 - island/sleep stats, including active islands and awake/sleeping body counts
-- velocity/post-position normal block solve stats
+- velocity/post-position normal and friction block solve stats
 - tangent impulse direction, shown as an orange arrow from the contact point
 - manifold contact count
 - WorldStats
@@ -987,7 +1026,9 @@ raylib viewer 保留为可选实验路径，只在 example 层链接 raylib。�
 - damping
 - impulse solver restitution/friction/angular impulse
 - static/dynamic friction selection
+- stable contact ordering
 - two-point normal block solve
+- two-point friction block solve
 - rolling friction
 - warm starting cache
 - velocity solver iterations
@@ -1051,15 +1092,21 @@ ctest --test-dir build -C Release --output-on-failure
 | 23 | Split velocity/position integration | 原流程先 impulse 后积分 gravity，长期支撑主要依赖 penalty | `World::step()` 先积分速度，再做 warm start/velocity impulse，最后积分位置；resting contact 能直接产生支撑冲量 | 当时仍混合使用 penalty，后续阶段 33 已改为默认关闭 penalty |
 | 24 | Collision filtering / layer-mask | 让 broadphase 在 narrowphase 前剔除不需要碰撞的 pair | `RigidBody` 提供 layer/mask，SAP 和 plane pair 生成时执行双向过滤，GDI stats 显示 filtered pair 数 | 还没有 sensor/trigger 和 query-only 过滤策略 |
 | 25 | Capsule shape + analytic contacts | 增加常用圆滑角色/胶囊体 primitive | Capsule 支持 AABB、近似 inertia、sphere/capsule/plane/OBB 解析接触；capsule-plane 可生成双端点 manifold | capsule-box/capsule-capsule 初版仍是单接触点，未做稳定 feature id 细化 |
-| 26 | Capsule manifold + feature id | 提升 capsule 持续接触的 warm-start 稳定性 | capsule start/end/side feature id；capsule-box 贴面和 capsule-capsule 平行重叠可生成多点 manifold | capsule-box manifold 仍主要覆盖端点贴面，未做完整圆柱-面 clipping |
+| 26 | Capsule manifold + feature id | 提升 capsule 持续接触的 warm-start 稳定性 | capsule start/end/side feature id；capsule-box face/edge 会把轴线段裁剪到 box reference face 或 edge 重叠区间并生成 clipped manifold；capsule-capsule 平行重叠可生成多点 manifold | capsule-box corner 仍是单点稳定 feature，不是多点 manifold |
 | 27 | Capsule inertia + torque visualization | 让 capsule 的旋转响应和可观察性都更接近预期 | capsule inertia 加入半球质心偏移项；`GdiMixedShapes` 增加 Capsule Torque 场景，并绘制 capsule 轴线、径向线、表面条纹和端点 tick | 仍是均匀密度近似，不是非均匀密度或偏心质心模型 |
 | 28 | GDI debug projection | 纯 2D x-y 视图最适合接触调试，但有时需要观察 z 方向提示 | `GdiMixedShapes` 默认使用 x-y debug view；`P` 可切到 2.5D sketch projection。2.5D 下 box/capsule/sphere 都保留单主轮廓，box 只加轻量偏移阴影和 z 轴标记，避免被误读成变形长方体、管子、圆柱或重复 shape | 2.5D 只是绘制层草图，不是相机系统，也没有真实遮挡排序或透视投影 |
 | 29 | Constraint solver workspace + SI/PGS backend | 避免继续在 `ImpulseSolver.cpp` 中堆叠求解逻辑 | 新增 `SolverBody` 和 `ContactConstraint`；`ImpulseSolver` 变成 contacts 到 constraint workspace 的门面，当前 backend 仍是 Sequential Impulse / PGS，外部 API 和现有行为保持稳定 | 还没有 block solver、joint constraint，也还不是 per-island backend 调度 |
 | 30 | Split impulse | 直接位置修正容易和真实速度/角速度混在一起，也不利于后续统一约束框架 | `SolverBody` 增加 split pseudo velocity；`ImpulseSolver` 增加 `solveSplitImpulse()`；`World` 默认用 split impulse 做穿透修正，旧 PositionSolver 保留为 fallback | 仍是逐点 PGS，不是 block solver；深堆叠和强耦合接触仍可能需要更强求解器 |
 | 31 | SolverContext + per-island solve loop | 全局 active contact 数组不利于 ordering、并行和 joint graph 扩展 | `World` 构建 `SolverContext`，并逐 active/awake island 调度 penalty、velocity SI/PGS、split impulse 和 final cleanup；`WorldStats` 增加 island solve 计数 | 当前仍是串行 per-island；joint 还没有参与 island graph，也还没有 island-level parallelism |
-| 32 | Two-point normal block solver | 逐点 SI/PGS 对两点支撑的耦合收敛慢，容易出现支撑冲量分配不均 | 对合格的 box-plane / box-box face 两点 manifold 组装 2x2 法向有效质量矩阵，并枚举小 LCP 情况求非负累计法向冲量；GDI stats 显示 block solve 数 | 只覆盖两点法向，摩擦仍是逐点求解；更大 manifold、摩擦 cone 和 Dantzig/MLCP 后端还未实现 |
+| 32 | Two-point normal block solver | 逐点 SI/PGS 对两点支撑的耦合收敛慢，容易出现支撑冲量分配不均 | 对合格的 box-plane / box-box face 两点 manifold 组装 2x2 法向有效质量矩阵，并枚举小 LCP 情况求非负累计法向冲量；GDI stats 显示 block solve 数 | 只覆盖两点法向；更大 manifold、摩擦 cone 和 Dantzig/MLCP 后端还未实现 |
 | 33 | Static/dynamic friction + optional penalty | 默认接触响应应更依赖 impulse/split impulse，penalty 只作为实验辅助；低速和滑动摩擦也需要分开 | `Material` 增加 `staticFriction`/`dynamicFriction`；friction solver 先尝试静摩擦停止滑动，超限后用动摩擦 clamp；`WorldSettings` 增加 `penaltyForcesEnabled` 和 `penaltyForceScale`，默认关闭 penalty；GDI stats 显示 penalty contact 数 | 仍是单切向方向的 Coulomb 近似，没有 2D friction cone、block friction 或各向异性摩擦 |
 | 34 | Physics regression / stability tests | 只靠 GDI 肉眼观察很难判断 solver 改动是否破坏已有场景 | `MpeTests` 增加 headless stability metrics 和 sphere stack、box stack、capsule rest、mixed shapes 回归场景；自动检查 warmup 后最大穿透、最终速度、sleep 状态和 contact 数 | 阈值仍是工程回归阈值，不是严格物理正确性证明；复杂低摩擦堆叠仍需要更强 solver 才能根治 |
+| 35 | Two-point block friction | 两点 manifold 的逐点摩擦忽略角速度耦合，容易让支撑接触的切向冲量分配不均 | 对合格的两点 box-plane / box-box face manifold 建立共享 tangent 的 2x2 bounded solve；先尝试 static limit，失败后使用 dynamic limit；GDI stats 显示 friction block solve 数 | 仍是单共享 tangent，不是完整 3D friction cone；更大 manifold 和各向异性摩擦还未实现 |
+| 36 | Stable solver contact ordering | SI/PGS 对 row 顺序敏感，candidate pair 或 manifold 插入顺序变化会带来轻微结果差异 | `ImpulseSolver` 在构建 workspace 前按 explicit body id pair、feature id、量化 point/normal 对 contacts 做稳定排序；新增顺序无关测试 | 仍不是严格跨平台 deterministic，但不再依赖进程内 pointer address 排序 |
+| 37 | Capsule-box side-face clipping | 端点球 manifold 会把长 capsule 贴面误建模成两个 cap 接触，feature 也不够稳定 | `appendCapsuleBoxContacts()` 优先选择 box reference face，把 capsule 轴线段裁剪到 face tangent bounds，再生成 side-face contacts；feature id 记录 capsule side、box face/edge 和裁剪边界来源；新增 clipping 回归测试 | 复杂边界接触仍可能退回单点或 endpoint fallback |
+| 38 | Capsule-box side-edge manifold | 长 capsule 沿 box edge 接触时，单点最近点不能表达一段边支撑 | 枚举 12 条 box local edge，选择最近且与 capsule 轴线近似平行的 edge，把两个 segment 的投影重叠区间裁成两个 contacts；feature id 记录 capsule side、box edge、capsule clip endpoint 和 box edge endpoint/corner | 不平行 edge/corner 仍是单点解析 fallback |
+| 39 | Contact reduction / manifold quality | clipping 或 corner fallback 在复杂姿态下可能产生过多、过近或顺序敏感的 contact rows | `detectContacts()` 对每个 body pair 做 manifold 后处理：合并重复点，最多保留 4 个 contacts，先选最深点，再按 tangent-plane spread 选点，并重新归一化 weight；新增 bounded manifold 回归测试 | reducer 仍是启发式，不是 SAT/GJK 级别的最优 contact reduction；极端边界 feature 切换仍可能发生 |
+| 40 | Explicit body/contact id | pointer address 不适合做长期身份、排序和缓存 key | `RigidBody` 增加单调递增 `BodyId`；broadphase pair lifetime、solver contact ordering、warm-start cache 改用 body id；新增 `makeContactId()` 和 GDI 短 id 标签 | id 仍是运行期生成，不是序列化资产 id；contact id 对无 feature contact 仍依赖量化 fallback |
 
 ## 当前限制
 
@@ -1071,7 +1118,7 @@ ctest --test-dir build -C Release --output-on-failure
 - Broadphase 已有 proxy cache 和 pair lifetime，但仍是单轴 SAP。
 - 已有 collision layer/mask，但还没有 sensor/trigger 和 query-only 过滤策略。
 - 没有 joints 或 constraints。
-- velocity solver 已整理为 constraint workspace + SI/PGS backend，并有初版 split impulse、per-island 调度和两点法向 block solve；但还没有 joint constraint、block friction 或通用 MLCP 后端。
+- velocity solver 已整理为 constraint workspace + SI/PGS backend，并有初版 split impulse、per-island 调度、两点法向 block solve 和两点共享切向 friction block；但还没有 joint constraint、完整 friction cone 或通用 MLCP 后端。
 - penalty force 默认关闭并作为可选辅助项保留；复杂堆叠仍可能需要更强的约束求解器，而不是重新依赖 penalty。
 - split impulse 已能通过伪角速度修正一部分旋转位置误差，但仍是逐点 PGS，不是完整 block/contact solver。
 - inertia 只支持当前内置 shape 的 local diagonal tensor，capsule inertia 仍是均匀密度近似模型；还没有自定义质心偏移和完整惯量张量。
@@ -1087,11 +1134,11 @@ ctest --test-dir build -C Release --output-on-failure
 2. Better debug tools
    在 GDI overlay 中继续加入 iteration/warm-start 参数热调节、每接触点历史曲线和非接触 candidate pair lifetime。
 
-3. Block friction / friction cone refinement
-   当前摩擦仍是单切向标量约束。后续可以做 block friction，或者在 3D 场景中使用两个切向方向近似 friction cone。
+3. Friction cone refinement
+   当前已有两点共享 tangent 的 block friction，但仍不是完整 3D friction cone。后续可以在 3D 场景中使用两个切向方向近似 cone，或者进一步做 block friction cone。
 
-4. Capsule manifold refinement
-   当前 capsule manifold 覆盖常见端点贴面和平行重叠。后续可以做更完整的 capsule-box 圆柱-面 clipping，以及 capsule 与 box edge 的双点/边特征匹配。
+4. Narrowphase feature stability
+   当前已有通用 contact reduction。后续如果继续强化 narrowphase，重点应放在非平行 edge/corner 的稳定单点选择、复杂姿态下的 feature 切换抑制，以及 explicit body/contact ids。
 
 5. MassProperties / center-of-mass offset
    把质量、局部质心和局部惯量张量显式建模，为非均匀密度、偏心形状和更真实的 capsule/compound body 做准备。

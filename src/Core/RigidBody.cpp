@@ -1,6 +1,7 @@
 #include "mpe/Core/RigidBody.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <utility>
 
@@ -9,6 +10,11 @@ namespace mpe {
 namespace {
 
 constexpr float kWakeEpsilon = 0.000001f;
+
+BodyId nextRigidBodyId() {
+    static std::atomic<BodyId> nextId{1};
+    return nextId.fetch_add(1, std::memory_order_relaxed);
+}
 
 Vec3 computeInertia(const Shape& shape, float mass) {
     if (mass <= 0.0f) {
@@ -90,7 +96,8 @@ RigidBody::RigidBody(std::shared_ptr<Shape> shape,
                      const Vec3& velocity,
                      bool isStatic,
                      const Material& material)
-    : m_position(position),
+    : m_id(nextRigidBodyId()),
+      m_position(position),
       m_velocity(velocity),
       m_force(),
       m_orientation(),
@@ -109,6 +116,10 @@ RigidBody::RigidBody(std::shared_ptr<Shape> shape,
       m_collisionMask(kAllCollisionLayers),
       m_shape(std::move(shape)),
       m_material(material) {}
+
+BodyId RigidBody::getId() const {
+    return m_id;
+}
 
 void RigidBody::applyForce(const Vec3& force) {
     if (m_isStatic) {

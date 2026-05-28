@@ -446,6 +446,7 @@ void World::solveVelocityIslands(const std::vector<const Island*>& islands,
 
         m_stats.velocityContacts += impulseStats.contacts;
         m_stats.velocityNormalBlockSolves += impulseStats.normalBlockSolves;
+        m_stats.velocityFrictionBlockSolves += impulseStats.frictionBlockSolves;
         m_stats.warmStartedContacts += impulseStats.warmStartedContacts;
     }
 
@@ -520,6 +521,7 @@ void World::solvePostPositionVelocity(const SolverContext& context) {
             ++m_stats.postPositionIslandSolves;
         }
         m_stats.postPositionNormalBlockSolves += impulseStats.normalBlockSolves;
+        m_stats.postPositionFrictionBlockSolves += impulseStats.frictionBlockSolves;
     }
 }
 

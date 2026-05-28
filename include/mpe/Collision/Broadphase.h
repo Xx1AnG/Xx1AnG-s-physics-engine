@@ -67,8 +67,8 @@ private:
     };
 
     struct PairKey {
-        const RigidBody* bodyA = nullptr;
-        const RigidBody* bodyB = nullptr;
+        BodyId bodyA = 0;
+        BodyId bodyB = 0;
 
         bool operator==(const PairKey& rhs) const;
     };

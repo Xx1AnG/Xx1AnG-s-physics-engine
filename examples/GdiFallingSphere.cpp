@@ -376,7 +376,7 @@ void drawScene(HDC hdc, const RECT& clientRect) {
         char statsStatus[360]{};
         std::snprintf(statsStatus,
                       sizeof(statsStatus),
-                      "last step: pairs %zu   contacts %zu   pen %zu   velI %zu   velC %zu   vIsl %zu   blk %zu/%zu   posI %zu   posC %zu   pIsl %zu   post %zu/%zu   warm %zu   cache %zu",
+                      "last step: pairs %zu   contacts %zu   pen %zu   velI %zu   velC %zu   vIsl %zu   nblk %zu/%zu   fblk %zu/%zu   posI %zu   posC %zu   pIsl %zu   post %zu/%zu   warm %zu   cache %zu",
                       stats.broadphasePairs,
                       stats.contacts,
                       stats.penaltyContacts,
@@ -385,6 +385,8 @@ void drawScene(HDC hdc, const RECT& clientRect) {
                       stats.velocityIslandSolves,
                       stats.velocityNormalBlockSolves,
                       stats.postPositionNormalBlockSolves,
+                      stats.velocityFrictionBlockSolves,
+                      stats.postPositionFrictionBlockSolves,
                       stats.positionIterations,
                       stats.positionContacts,
                       stats.positionIslandSolves,

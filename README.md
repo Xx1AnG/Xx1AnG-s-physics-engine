@@ -272,13 +272,16 @@ The first broadphase layer is intentionally compact:
 - `computeAABB()` supports spheres, oriented boxes, and capsules.
 - Infinite planes do not produce finite AABBs and are passed through as
   plane-body candidate pairs.
+- Each `RigidBody` owns an explicit monotonic `BodyId`, used by caches and
+  stable ordering instead of raw pointer identity.
 - `RigidBody` owns a collision `layer` and `mask`. A candidate pair is kept
   only when `A.mask & B.layer` and `B.mask & A.layer` are both non-zero.
 - `Broadphase::computePairs()` uses a single-axis sweep-and-prune pass on
   finite shape AABBs, then performs a full AABB overlap check before
   narrowphase collision detection.
 - `BroadphaseCache` keeps finite-body proxies between frames, updates their
-  AABBs, maintains SAP order with insertion sort, and tracks pair lifetime.
+  AABBs, maintains SAP order with insertion sort, and tracks pair lifetime
+  using explicit body ids.
 - `World` owns a `BroadphaseCache` for the main step. Internal post-integration
   correction passes still use the stateless broadphase path so pair lifetime is
   advanced once per simulation step.
@@ -351,18 +354,24 @@ The older direct position solver remains available as a fallback.
 The impulse solver can also use a small `ContactImpulseCache`. `World` owns this
 cache and warm-starts contacts by reapplying the previous frame's accumulated
 normal and tangent impulses before solving the current frame. Cache keys are
-based on body pointers plus `ContactFeature` ids when available, with quantized
-contact point and normal kept as a fallback for contacts that do not yet have a
-stable feature id.
+based on explicit body ids plus `ContactFeature` ids when available, with
+quantized contact point and normal kept as a fallback for contacts that do not
+yet have a stable feature id. `makeContactId()` exposes the same identity idea
+as a compact debug/cache id for a single contact.
 
 Internally, the impulse path is now organized as a small constraint-solver
 pipeline. Contacts are first converted into `ContactConstraint` rows, dynamic
 bodies are cached as lightweight `SolverBody` entries, and the current backend
 solves those rows with the existing Sequential Impulse / PGS iteration model.
+Before building constraints, contacts are sorted by explicit body id pair,
+feature id, and quantized point/normal fallback data. This makes solver results
+less sensitive to broadphase or manifold insertion order while leaving the
+public contact list unchanged.
 For eligible two-point box-plane and box-box face manifolds, the backend solves
 the coupled normal impulses as a tiny 2x2 block instead of treating each point
-as an isolated scalar row. Friction still runs per contact point after the
-normal pass.
+as an isolated scalar row. The same two-point manifold can also use a bounded
+2x2 block friction solve along a shared tangent direction, so contact-point
+sliding is reduced without treating the two friction rows as fully independent.
 The split impulse backend uses the same workspace but operates on separate
 pseudo velocities. This keeps the public `ImpulseSolver` API stable while
 making later backends such as joint solving or alternative solver algorithms
@@ -425,6 +434,8 @@ write into the same settings object.
 - `velocityIslandSolves`: active islands solved by the velocity solver.
 - `velocityNormalBlockSolves`: two-point normal manifold blocks solved by the
   velocity solver.
+- `velocityFrictionBlockSolves`: two-point friction manifold blocks solved by
+  the velocity solver.
 - `positionIterations`: position correction passes that actually ran.
 - `positionContacts`: contacts processed during position correction.
 - `positionIslandSolves`: awake islands solved during position correction.
@@ -432,6 +443,8 @@ write into the same settings object.
 - `postPositionIslandSolves`: islands solved by the final cleanup impulse pass.
 - `postPositionNormalBlockSolves`: two-point normal manifold blocks solved by
   the final cleanup impulse pass.
+- `postPositionFrictionBlockSolves`: two-point friction manifold blocks solved
+  by the final cleanup impulse pass.
 - `warmStartedContacts`: contacts that received a cached impulse this step.
 - `cachedImpulses`: active contact impulse cache entries after pruning.
 - `islands`, `activeIslands`, `sleepingIslands`: island counts from the current
@@ -446,6 +459,12 @@ Single-point contacts keep weight `1.0`. Multi-point manifolds distribute weight
 across contact points so the solver does not multiply the total force simply
 because more points were generated.
 
+After each body-pair narrowphase pass, `detectContacts()` performs a small
+contact reduction pass: near-duplicate points or duplicate feature ids are
+merged, each manifold is capped at four contacts, the deepest contact is kept
+first, and the remaining contacts are chosen for spread in the tangent plane.
+Weights are normalized again after reduction.
+
 Current manifold support:
 
 - Box-plane: uses penetrating box corners projected onto the plane.
@@ -453,8 +472,10 @@ Current manifold support:
   manifolds, and closest-edge points for edge-edge manifolds.
 - Capsule-plane: uses capsule endpoint spheres projected onto the plane, so a
   horizontal capsule can rest on two points.
-- Capsule-box: uses endpoint contacts when the capsule side lies against a
-  box face, while keeping a single analytic fallback for point-like hits.
+- Capsule-box: clips the capsule side axis against the box reference face for
+  side-face manifolds, and against near-parallel box edges for side-edge
+  manifolds, while keeping endpoint contacts and a single analytic fallback for
+  point-like hits.
 - Capsule-capsule: parallel overlapping capsules can generate two contacts
   across the overlapping segment interval.
 
@@ -491,8 +512,8 @@ Current inertia support:
   capsule-OBB, capsule-capsule, OBB-plane, and OBB-OBB collision are
   implemented.
 - Box contacts use orientation and can generate multiple contact points.
-  Capsule-plane, capsule-box side contacts, and parallel capsule-capsule
-  contacts can also generate small manifolds.
+  Capsule-plane, capsule-box side-face/side-edge clipping, and parallel
+  capsule-capsule contacts can also generate small manifolds.
 - Broadphase uses a cached single-axis SAP in `World`, but it still sweeps only
   one axis.
 - Sleeping and contact islands are used by the solver pipeline, but joints are
@@ -501,16 +522,17 @@ Current inertia support:
   and box contact paths. Sphere-box contacts use face/edge/corner topology on
   the box side, and box-box face clipping stores topological clipped
   vertex/edge/face feature ids for both bodies. Capsule contacts use stable
-  start endpoint, end endpoint, and side feature ids.
+  start endpoint, end endpoint, side, capsule-box clipped boundary, and box
+  edge/corner feature ids.
 - Rendering is example-only; the physics engine has no renderer abstraction yet.
 - The raylib example may be unreliable on machines with problematic OpenGL
   drivers; use `GdiFallingSphere` on Windows when that happens.
 - The default contact response is impulse plus split impulse position
   correction. Penalty force is now optional, but solver parameters and timestep
   still affect stability and bounce behavior.
-- The velocity solver has a first 2-point normal block path for box-plane and
-  box-box face manifolds, but friction and larger manifolds are still solved as
-  scalar contact rows.
+- The velocity solver has first 2-point normal and tangent block paths for
+  box-plane and box-box face manifolds, but larger manifolds and full 3D
+  friction cones are still approximated.
 - Rolling friction is a simple contact-space angular damping term, not a full
   rolling constraint model.
 - OBB-OBB manifolds use SAT face clipping for face-face contacts and a
@@ -525,4 +547,5 @@ Current inertia support:
    constraints.
 2. Add runtime debug controls for solver parameters such as iteration count,
    warm-start scale, and friction.
-3. Add block friction or friction-cone refinement for multi-point manifolds.
+3. Extend friction-cone refinement beyond the current two-point shared-tangent
+   approximation.

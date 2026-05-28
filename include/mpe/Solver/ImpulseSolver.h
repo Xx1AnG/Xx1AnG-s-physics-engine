@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <unordered_map>
 #include <vector>
 
@@ -16,6 +17,7 @@ struct ImpulseSolverStats {
     std::size_t contacts = 0;
     std::size_t warmStartedContacts = 0;
     std::size_t normalBlockSolves = 0;
+    std::size_t frictionBlockSolves = 0;
 };
 
 class ContactImpulseCache {
@@ -34,8 +36,8 @@ private:
     friend class ImpulseSolver;
 
     struct Key {
-        const RigidBody* bodyA = nullptr;
-        const RigidBody* bodyB = nullptr;
+        std::uint64_t bodyA = 0;
+        std::uint64_t bodyB = 0;
         bool hasFeature = false;
         int featureType = 0;
         int featureA = -1;

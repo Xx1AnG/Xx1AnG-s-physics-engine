@@ -1,10 +1,14 @@
 #pragma once
 
+#include <cstdint>
+
 #include "mpe/Math/Vec3.h"
 
 namespace mpe {
 
 class RigidBody;
+
+using ContactId = std::uint64_t;
 
 enum class ContactFeatureType {
     None,
@@ -44,5 +48,7 @@ struct Contact {
     float weight = 1.0f;
     ContactFeature feature;
 };
+
+ContactId makeContactId(const Contact& contact);
 
 } // namespace mpe

@@ -12,6 +12,7 @@
 namespace mpe {
 
 using CollisionLayer = std::uint32_t;
+using BodyId = std::uint64_t;
 
 constexpr CollisionLayer kDefaultCollisionLayer = 0x00000001u;
 constexpr CollisionLayer kAllCollisionLayers = 0xffffffffu;
@@ -24,6 +25,8 @@ public:
               const Vec3& velocity = Vec3(),
               bool isStatic = false,
               const Material& material = Material());
+
+    BodyId getId() const;
 
     void applyForce(const Vec3& force);
     void applyTorque(const Vec3& torque);
@@ -76,6 +79,7 @@ public:
     bool canCollideWith(const RigidBody& other) const;
 
 private:
+    BodyId m_id;
     Vec3 m_position;
     Vec3 m_velocity;
     Vec3 m_force;

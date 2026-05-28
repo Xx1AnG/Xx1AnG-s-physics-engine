@@ -339,6 +339,48 @@ void testComputeAABB() {
     require(!mpe::computeAABB(*plane, planeAABB), "Plane has no finite AABB");
 }
 
+void testRigidBodyIdsAreUniqueAndMonotonic() {
+    auto bodyA = makeSphere(0.5f, 1.0f, mpe::Vec3());
+    auto bodyB = makeSphere(0.5f, 1.0f, mpe::Vec3());
+
+    require(bodyA->getId() != 0, "RigidBody id is non-zero");
+    require(bodyB->getId() != 0, "Second RigidBody id is non-zero");
+    require(bodyA->getId() != bodyB->getId(), "RigidBody ids are unique");
+    require(bodyB->getId() > bodyA->getId(), "RigidBody ids increase with creation order");
+}
+
+void testContactIdUsesBodyIdsAndFeatures() {
+    auto sphere = makeSphere(0.5f, 1.0f, mpe::Vec3(0.0f, 0.25f, 0.0f));
+    auto plane = makePlane(mpe::Vec3(0.0f, 1.0f, 0.0f), 0.0f);
+
+    mpe::Contact contact;
+    require(mpe::detectContact(*sphere, *plane, contact), "Contact id source contact detected");
+
+    const mpe::ContactId id = mpe::makeContactId(contact);
+    mpe::Contact movedContact = contact;
+    movedContact.point.x += 0.75f;
+    movedContact.point.z -= 0.25f;
+    require(mpe::makeContactId(movedContact) == id,
+            "Feature-backed contact id survives contact point movement");
+
+    auto otherSphere = makeSphere(0.5f, 1.0f, mpe::Vec3(0.0f, 0.25f, 0.0f));
+    mpe::Contact otherContact;
+    require(mpe::detectContact(*otherSphere, *plane, otherContact),
+            "Second contact id source contact detected");
+    require(mpe::makeContactId(otherContact) != id,
+            "Contact id includes explicit body ids");
+
+    mpe::Contact fallbackContact = contact;
+    fallbackContact.feature = mpe::ContactFeature();
+    const mpe::ContactId fallbackId = mpe::makeContactId(fallbackContact);
+    fallbackContact.point.x += 0.01f;
+    require(mpe::makeContactId(fallbackContact) == fallbackId,
+            "Featureless contact id uses quantized point fallback");
+    fallbackContact.point.x += 0.2f;
+    require(mpe::makeContactId(fallbackContact) != fallbackId,
+            "Featureless contact id changes across quantized point cells");
+}
+
 bool containsPair(const std::vector<mpe::BodyPair>& pairs,
                   const std::shared_ptr<mpe::RigidBody>& bodyA,
                   const std::shared_ptr<mpe::RigidBody>& bodyB) {
@@ -677,17 +719,144 @@ void testCapsuleBoxManifold() {
     std::vector<mpe::Contact> contacts;
     mpe::detectContacts(*capsule, *box, contacts);
 
-    require(contacts.size() == 2, "Capsule-box manifold has two endpoint contacts");
+    require(contacts.size() == 2, "Capsule-box manifold has two side-face contacts");
     require(contacts.size() == 2 && contacts[0].feature.type == mpe::ContactFeatureType::CapsuleBox,
             "Capsule-box manifold feature type");
-    require(contacts.size() == 2 && contacts[0].feature.featureA != contacts[1].feature.featureA,
-            "Capsule-box manifold keeps endpoint features distinct");
+    require(contacts.size() == 2 && contacts[0].feature.featureA == 2 &&
+                contacts[1].feature.featureA == 2,
+            "Capsule-box manifold uses side feature for face clipping");
     require(contacts.size() == 2 && contacts[0].feature.featureB == contacts[1].feature.featureB,
             "Capsule-box manifold uses same box face feature");
+    require(contacts.size() == 2 && contacts[0].feature.featureC != contacts[1].feature.featureC,
+            "Capsule-box manifold keeps clipped capsule endpoints distinct");
     require(contacts.size() == 2 && approx(contacts[0].weight, 0.5f),
             "Capsule-box manifold normalizes first weight");
     require(contacts.size() == 2 && approx(contacts[1].weight, 0.5f),
             "Capsule-box manifold normalizes second weight");
+}
+
+void testCapsuleBoxSideFaceClipping() {
+    auto capsule = makeCapsule(0.2f, 1.0f, 1.0f, mpe::Vec3(0.0f, 0.68f, 0.0f));
+    capsule->setOrientation(mpe::Quat::fromAxisAngle(mpe::Vec3(0.0f, 0.0f, 1.0f), 0.5f * kPi));
+    auto box = makeBox(mpe::Vec3(0.5f, 0.5f, 0.5f), 0.0f, mpe::Vec3(), true);
+
+    std::vector<mpe::Contact> contacts;
+    mpe::detectContacts(*capsule, *box, contacts);
+
+    require(contacts.size() == 2, "Capsule-box side clipping produces two face contacts");
+
+    float minX = 1000.0f;
+    float maxX = -1000.0f;
+    int sideFeatureCount = 0;
+    int edgeFeatureCount = 0;
+    int distinctClipBoundaryCount = 0;
+
+    if (contacts.size() == 2) {
+        minX = contacts[0].point.x < contacts[1].point.x ? contacts[0].point.x : contacts[1].point.x;
+        maxX = contacts[0].point.x > contacts[1].point.x ? contacts[0].point.x : contacts[1].point.x;
+        distinctClipBoundaryCount =
+            contacts[0].feature.featureD != contacts[1].feature.featureD ? 2 : 1;
+    }
+
+    for (const mpe::Contact& contact : contacts) {
+        if (contact.feature.featureA == 2) {
+            ++sideFeatureCount;
+        }
+        if (isBoxEdgeFeature(contact.feature.featureB)) {
+            ++edgeFeatureCount;
+        }
+        requireApprox(contact.point.y, 0.5f, "Capsule-box clipped contact lies on box top");
+        requireApprox(contact.penetrationDepth, 0.02f, "Capsule-box clipped penetration", 0.0001f);
+    }
+
+    requireApprox(minX, -0.5f, "Capsule-box side clipping min x", 0.0001f);
+    requireApprox(maxX, 0.5f, "Capsule-box side clipping max x", 0.0001f);
+    require(sideFeatureCount == 2, "Capsule-box side clipping keeps capsule side features");
+    require(edgeFeatureCount == 2, "Capsule-box side clipping tracks box edge boundaries");
+    require(distinctClipBoundaryCount == 2,
+            "Capsule-box side clipping keeps boundary features distinct");
+}
+
+void testCapsuleBoxSideEdgeManifold() {
+    auto capsule = makeCapsule(0.2f, 1.0f, 1.0f, mpe::Vec3(0.0f, 0.6f, 0.6f));
+    capsule->setOrientation(mpe::Quat::fromAxisAngle(mpe::Vec3(0.0f, 0.0f, 1.0f), 0.5f * kPi));
+    auto box = makeBox(mpe::Vec3(0.5f, 0.5f, 0.5f), 0.0f, mpe::Vec3(), true);
+
+    std::vector<mpe::Contact> contacts;
+    mpe::detectContacts(*capsule, *box, contacts);
+
+    require(contacts.size() == 2, "Capsule-box side-edge manifold has two contacts");
+
+    float minX = 1000.0f;
+    float maxX = -1000.0f;
+    int sideFeatureCount = 0;
+    int edgeFeatureCount = 0;
+    int vertexBoundaryCount = 0;
+    int distinctCapsuleBoundaryCount = 0;
+    int distinctBoxBoundaryCount = 0;
+
+    if (contacts.size() == 2) {
+        minX = contacts[0].point.x < contacts[1].point.x ? contacts[0].point.x : contacts[1].point.x;
+        maxX = contacts[0].point.x > contacts[1].point.x ? contacts[0].point.x : contacts[1].point.x;
+        distinctCapsuleBoundaryCount =
+            contacts[0].feature.featureC != contacts[1].feature.featureC ? 2 : 1;
+        distinctBoxBoundaryCount =
+            contacts[0].feature.featureD != contacts[1].feature.featureD ? 2 : 1;
+    }
+
+    for (const mpe::Contact& contact : contacts) {
+        if (contact.feature.featureA == 2) {
+            ++sideFeatureCount;
+        }
+        if (isBoxEdgeFeature(contact.feature.featureB)) {
+            ++edgeFeatureCount;
+        }
+        if (isBoxVertexFeature(contact.feature.featureD)) {
+            ++vertexBoundaryCount;
+        }
+        requireApprox(contact.point.y, 0.5f, "Capsule-box edge contact point y");
+        requireApprox(contact.point.z, 0.5f, "Capsule-box edge contact point z");
+        requireApprox(contact.normal.y, 0.707106f, "Capsule-box edge normal y", 0.001f);
+        requireApprox(contact.normal.z, 0.707106f, "Capsule-box edge normal z", 0.001f);
+        requireApprox(contact.penetrationDepth,
+                      0.0585786f,
+                      "Capsule-box edge clipped penetration",
+                      0.0001f);
+    }
+
+    requireApprox(minX, -0.5f, "Capsule-box side-edge clipping min x", 0.0001f);
+    requireApprox(maxX, 0.5f, "Capsule-box side-edge clipping max x", 0.0001f);
+    require(sideFeatureCount == 2, "Capsule-box side-edge keeps capsule side features");
+    require(edgeFeatureCount == 2, "Capsule-box side-edge tracks box edge feature");
+    require(vertexBoundaryCount == 2, "Capsule-box side-edge tracks edge endpoint vertices");
+    require(distinctCapsuleBoundaryCount == 2,
+            "Capsule-box side-edge keeps capsule clip endpoints distinct");
+    require(distinctBoxBoundaryCount == 2,
+            "Capsule-box side-edge keeps box edge endpoint features distinct");
+}
+
+void testCapsuleBoxCornerFeatureStability() {
+    auto box = makeBox(mpe::Vec3(0.5f, 0.5f, 0.5f), 0.0f, mpe::Vec3(), true);
+
+    auto capsuleA = makeCapsule(0.4f, 0.2f, 1.0f, mpe::Vec3(0.76f, 0.74f, 0.74f));
+    capsuleA->setOrientation(mpe::Quat::fromAxisAngle(mpe::Vec3(0.0f, 0.0f, 1.0f), 0.5f * kPi));
+    auto capsuleB = makeCapsule(0.4f, 0.2f, 1.0f, mpe::Vec3(0.78f, 0.75f, 0.73f));
+    capsuleB->setOrientation(mpe::Quat::fromAxisAngle(mpe::Vec3(0.0f, 0.0f, 1.0f), 0.5f * kPi));
+
+    mpe::Contact contactA;
+    mpe::Contact contactB;
+    require(mpe::detectContact(*capsuleA, *box, contactA),
+            "Capsule-box corner contact A detected");
+    require(mpe::detectContact(*capsuleB, *box, contactB),
+            "Capsule-box corner contact B detected");
+    require(contactA.feature.type == mpe::ContactFeatureType::CapsuleBox,
+            "Capsule-box corner feature type A");
+    require(contactB.feature.type == mpe::ContactFeatureType::CapsuleBox,
+            "Capsule-box corner feature type B");
+    require(isBoxVertexFeature(contactA.feature.featureB),
+            "Capsule-box corner feature A uses box vertex");
+    require(contactA.feature.featureB == contactB.feature.featureB,
+            "Capsule-box corner feature remains stable across small movement");
 }
 
 void testCapsuleBoxInteriorAxisContact() {
@@ -1004,6 +1173,31 @@ void testRotatedBoxBoxManifold() {
         require(contact.feature.isValid(), "Rotated box-box manifold has feature");
     }
     requireApprox(weightSum, 1.0f, "Rotated box-box manifold weight sum");
+}
+
+void testContactReductionKeepsBoxBoxManifoldBounded() {
+    auto boxA = makeBox(mpe::Vec3(1.2f, 0.25f, 0.9f), 1.0f, mpe::Vec3(0.1f, 0.76f, 0.05f));
+    auto boxB = makeBox(mpe::Vec3(0.8f, 0.5f, 0.8f), 0.0f, mpe::Vec3(), true);
+    boxA->setOrientation(makeEulerRotation(0.0f, 0.32f, 0.18f));
+
+    std::vector<mpe::Contact> contacts;
+    mpe::detectContacts(*boxA, *boxB, contacts);
+
+    require(!contacts.empty(), "Contact reduction test detects box-box contacts");
+    require(contacts.size() <= 4, "Contact reduction limits manifold to four contacts");
+
+    float weightSum = 0.0f;
+    for (std::size_t i = 0; i < contacts.size(); ++i) {
+        weightSum += contacts[i].weight;
+        require(contacts[i].feature.isValid(), "Reduced contact keeps feature id");
+
+        for (std::size_t j = i + 1; j < contacts.size(); ++j) {
+            require((contacts[i].point - contacts[j].point).lengthSquared() > 0.000025f,
+                    "Reduced contacts are not near-duplicates");
+        }
+    }
+
+    requireApprox(weightSum, 1.0f, "Reduced manifold weight sum");
 }
 
 void testEdgeEdgeBoxBoxManifold() {
@@ -1388,6 +1582,108 @@ void testImpulseSolverUsesTwoPointNormalBlock() {
                   0.0001f);
 }
 
+void testImpulseSolverUsesTwoPointFrictionBlock() {
+    auto box = makeBox(mpe::Vec3(0.5f, 0.5f, 0.5f), 1.0f, mpe::Vec3());
+    auto plane = makePlane(mpe::Vec3(0.0f, 1.0f, 0.0f), 0.0f);
+    box->setVelocity(mpe::Vec3(2.0f, -10.0f, 0.0f));
+    box->setMaterial(mpe::Material(10000.0f, 80.0f, 0.0f, 3.0f, 2.0f, 0.0f));
+    plane->setMaterial(mpe::Material(10000.0f, 80.0f, 0.0f, 3.0f, 2.0f, 0.0f));
+
+    mpe::Contact leftContact;
+    leftContact.bodyA = box.get();
+    leftContact.bodyB = plane.get();
+    leftContact.point = mpe::Vec3(-0.5f, -0.5f, 0.0f);
+    leftContact.normal = mpe::Vec3(0.0f, 1.0f, 0.0f);
+    leftContact.penetrationDepth = 0.1f;
+    leftContact.weight = 0.5f;
+    leftContact.feature = {mpe::ContactFeatureType::BoxPlaneCorner, 200, -1, -1, -1};
+
+    mpe::Contact rightContact = leftContact;
+    rightContact.point = mpe::Vec3(0.5f, -0.5f, 0.0f);
+    rightContact.feature = {mpe::ContactFeatureType::BoxPlaneCorner, 201, -1, -1, -1};
+
+    const mpe::ImpulseSolver solver;
+    const mpe::ImpulseSolverStats stats =
+        solver.solve({leftContact, rightContact}, 1);
+
+    require(stats.normalBlockSolves == 1,
+            "Friction block test uses matching normal block");
+    require(stats.frictionBlockSolves == 1,
+            "Impulse solver reports one two-point friction block");
+    const mpe::Vec3 leftContactVelocity =
+        box->getVelocity() +
+        box->getAngularVelocity().cross(leftContact.point - box->getPosition());
+    const mpe::Vec3 rightContactVelocity =
+        box->getVelocity() +
+        box->getAngularVelocity().cross(rightContact.point - box->getPosition());
+    requireApprox(leftContactVelocity.x,
+                  0.0f,
+                  "Two-point friction block cancels left contact tangent velocity",
+                  0.0001f);
+    requireApprox(rightContactVelocity.x,
+                  0.0f,
+                  "Two-point friction block cancels right contact tangent velocity",
+                  0.0001f);
+    requireApprox(box->getVelocity().y,
+                  0.0f,
+                  "Two-point friction block preserves normal support",
+                  0.0001f);
+}
+
+void testImpulseSolverStableContactOrdering() {
+    auto firstBox = makeBox(mpe::Vec3(0.5f, 0.5f, 0.5f), 1.0f, mpe::Vec3());
+    auto firstStatic = makePlane(mpe::Vec3(0.0f, 1.0f, 0.0f), 0.0f);
+    auto secondBox = makeBox(mpe::Vec3(0.5f, 0.5f, 0.5f), 1.0f, mpe::Vec3());
+    auto secondStatic = makePlane(mpe::Vec3(0.0f, 1.0f, 0.0f), 0.0f);
+
+    firstBox->setVelocity(mpe::Vec3(-2.0f, -3.0f, 0.0f));
+    secondBox->setVelocity(mpe::Vec3(-2.0f, -3.0f, 0.0f));
+    firstBox->setAngularVelocity(mpe::Vec3(0.0f, 0.0f, 1.0f));
+    secondBox->setAngularVelocity(mpe::Vec3(0.0f, 0.0f, 1.0f));
+
+    auto makeFloorContact = [](mpe::RigidBody* bodyA, mpe::RigidBody* bodyB) {
+        mpe::Contact contact;
+        contact.bodyA = bodyA;
+        contact.bodyB = bodyB;
+        contact.point = mpe::Vec3(0.35f, -0.5f, 0.0f);
+        contact.normal = mpe::Vec3(0.0f, 1.0f, 0.0f);
+        contact.penetrationDepth = 0.1f;
+        return contact;
+    };
+
+    auto makeWallContact = [](mpe::RigidBody* bodyA, mpe::RigidBody* bodyB) {
+        mpe::Contact contact;
+        contact.bodyA = bodyA;
+        contact.bodyB = bodyB;
+        contact.point = mpe::Vec3(-0.5f, 0.25f, 0.0f);
+        contact.normal = mpe::Vec3(1.0f, 0.0f, 0.0f);
+        contact.penetrationDepth = 0.1f;
+        return contact;
+    };
+
+    const mpe::Contact firstFloor = makeFloorContact(firstBox.get(), firstStatic.get());
+    const mpe::Contact firstWall = makeWallContact(firstBox.get(), firstStatic.get());
+    const mpe::Contact secondFloor = makeFloorContact(secondBox.get(), secondStatic.get());
+    const mpe::Contact secondWall = makeWallContact(secondBox.get(), secondStatic.get());
+
+    const mpe::ImpulseSolver solver;
+    solver.solve({firstFloor, firstWall}, 1);
+    solver.solve({secondWall, secondFloor}, 1);
+
+    requireApprox(firstBox->getVelocity().x,
+                  secondBox->getVelocity().x,
+                  "Stable contact ordering keeps linear velocity x independent of input order",
+                  0.0001f);
+    requireApprox(firstBox->getVelocity().y,
+                  secondBox->getVelocity().y,
+                  "Stable contact ordering keeps linear velocity y independent of input order",
+                  0.0001f);
+    requireApprox(firstBox->getAngularVelocity().z,
+                  secondBox->getAngularVelocity().z,
+                  "Stable contact ordering keeps angular velocity independent of input order",
+                  0.0001f);
+}
+
 void testImpulseSolverWarmStartingCache() {
     auto sphere = makeSphere(0.5f, 1.0f, mpe::Vec3(0.0f, 0.25f, 0.0f));
     auto plane = makePlane(mpe::Vec3(0.0f, 1.0f, 0.0f), 0.0f);
@@ -1714,6 +2010,8 @@ void testWorldStats() {
     require(initialStats.velocityIslandSolves == 0, "WorldStats default velocity island solves");
     require(initialStats.velocityNormalBlockSolves == 0,
             "WorldStats default velocity normal block solves");
+    require(initialStats.velocityFrictionBlockSolves == 0,
+            "WorldStats default velocity friction block solves");
     require(initialStats.positionIterations == 0, "WorldStats default position iterations");
     require(initialStats.positionContacts == 0, "WorldStats default position contacts");
     require(initialStats.positionIslandSolves == 0, "WorldStats default position island solves");
@@ -1722,6 +2020,8 @@ void testWorldStats() {
             "WorldStats default post-position island solves");
     require(initialStats.postPositionNormalBlockSolves == 0,
             "WorldStats default post-position normal block solves");
+    require(initialStats.postPositionFrictionBlockSolves == 0,
+            "WorldStats default post-position friction block solves");
     require(initialStats.warmStartedContacts == 0, "WorldStats default warm started contacts");
     require(initialStats.cachedImpulses == 0, "WorldStats default cached impulses");
     require(initialStats.islands == 0, "WorldStats default islands");
@@ -1762,6 +2062,8 @@ void testWorldStats() {
     require(stats.velocityIslandSolves == 1, "WorldStats velocity island solves");
     require(stats.velocityNormalBlockSolves == 0,
             "WorldStats velocity normal block solves for single-point sphere contact");
+    require(stats.velocityFrictionBlockSolves == 0,
+            "WorldStats velocity friction block solves for single-point sphere contact");
     require(stats.positionIterations == 1, "WorldStats position iterations used");
     require(stats.positionContacts == 1, "WorldStats position contacts processed");
     require(stats.positionIslandSolves == 1, "WorldStats position island solves");
@@ -1769,6 +2071,8 @@ void testWorldStats() {
     require(stats.postPositionIslandSolves == 0, "WorldStats post-position island solves");
     require(stats.postPositionNormalBlockSolves == 0,
             "WorldStats post-position normal block solves for corrected sphere contact");
+    require(stats.postPositionFrictionBlockSolves == 0,
+            "WorldStats post-position friction block solves for corrected sphere contact");
     require(stats.cachedImpulses == 1, "WorldStats cached impulse count");
     require(stats.islands == 1, "WorldStats island count");
     require(stats.activeIslands == 1, "WorldStats active island count");
@@ -2181,6 +2485,8 @@ int main() {
     testMat3();
     testAABBOverlap();
     testComputeAABB();
+    testRigidBodyIdsAreUniqueAndMonotonic();
+    testContactIdUsesBodyIdsAndFeatures();
     testRigidBodyCollisionFiltering();
     testBroadphasePairs();
     testBroadphaseCollisionFiltering();
@@ -2196,6 +2502,9 @@ int main() {
     testCapsulePlaneManifold();
     testCapsuleBoxContact();
     testCapsuleBoxManifold();
+    testCapsuleBoxSideFaceClipping();
+    testCapsuleBoxSideEdgeManifold();
+    testCapsuleBoxCornerFeatureStability();
     testCapsuleBoxInteriorAxisContact();
     testCapsuleCapsuleContact();
     testCapsuleCapsuleManifold();
@@ -2211,6 +2520,7 @@ int main() {
     testClippedBoxBoxFaceFeatures();
     testBoxBoxFaceFeatureWarmStartingCache();
     testRotatedBoxBoxManifold();
+    testContactReductionKeepsBoxBoxManifoldBounded();
     testEdgeEdgeBoxBoxManifold();
     testSeparatedRotatedBoxBoxContact();
     testMaterialAffectsPenaltyForce();
@@ -2231,6 +2541,8 @@ int main() {
     testImpulseSolverUsesRollingFriction();
     testImpulseSolverIterationStats();
     testImpulseSolverUsesTwoPointNormalBlock();
+    testImpulseSolverUsesTwoPointFrictionBlock();
+    testImpulseSolverStableContactOrdering();
     testImpulseSolverWarmStartingCache();
     testImpulseCacheDebugLookupDoesNotMarkUsed();
     testPositionSolverMovesDynamicBodyOutOfStaticBody();

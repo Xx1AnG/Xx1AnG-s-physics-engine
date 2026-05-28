@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cmath>
 #include <memory>
 #include <vector>
@@ -199,6 +200,15 @@ struct Segment {
     Vec3 end;
 };
 
+struct BoxLocalEdge {
+    Segment segment;
+    int edgeAxis = 0;
+    int edgeId = -1;
+    int featureCode = -1;
+    int startCorner = -1;
+    int endCorner = -1;
+};
+
 struct SegmentClosestPoints {
     Vec3 pointA;
     Vec3 pointB;
@@ -214,6 +224,8 @@ struct SegmentPoint {
 constexpr int kCapsuleStartFeature = 0;
 constexpr int kCapsuleEndFeature = 1;
 constexpr int kCapsuleSideFeature = 2;
+constexpr int kCapsuleBoxRadiusClipFeature = 700;
+constexpr int kCapsuleBoxOrdinalClipFeatureBase = 800;
 
 int boxEdgeId(int edgeAxis, const Vec3& localPointOnEdge) {
     const int firstFixedAxis = edgeAxis == 0 ? 1 : 0;
@@ -724,6 +736,23 @@ ContactFeature capsuleBoxFeature(float capsuleParameter, int boxFeature) {
     };
 }
 
+ContactFeature capsuleBoxSideClipFeature(int boxFeature,
+                                         int capsuleBoundaryFeature,
+                                         int clipBoundaryFeature,
+                                         int ordinal) {
+    if (capsuleBoundaryFeature == kCapsuleSideFeature && clipBoundaryFeature < 0) {
+        clipBoundaryFeature = kCapsuleBoxOrdinalClipFeatureBase + ordinal;
+    }
+
+    return ContactFeature{
+        ContactFeatureType::CapsuleBox,
+        kCapsuleSideFeature,
+        boxFeature,
+        capsuleBoundaryFeature,
+        clipBoundaryFeature
+    };
+}
+
 ContactFeature capsuleCapsuleFeature(float parameterA, float parameterB) {
     return ContactFeature{
         ContactFeatureType::CapsuleCapsule,
@@ -878,6 +907,191 @@ void normalizeContactWeights(std::vector<Contact>& contacts, std::size_t firstCo
     }
 }
 
+bool sameContactFeature(const Contact& a, const Contact& b) {
+    return a.feature.isValid() &&
+           b.feature.isValid() &&
+           a.feature.type == b.feature.type &&
+           a.feature.featureA == b.feature.featureA &&
+           a.feature.featureB == b.feature.featureB &&
+           a.feature.featureC == b.feature.featureC &&
+           a.feature.featureD == b.feature.featureD;
+}
+
+bool isDuplicateManifoldContact(const Contact& a, const Contact& b) {
+    constexpr float duplicatePointDistanceSquared = 0.000025f;
+    if (sameContactFeature(a, b)) {
+        return true;
+    }
+
+    return (a.point - b.point).lengthSquared() <= duplicatePointDistanceSquared;
+}
+
+Vec3 averageContactNormal(const std::vector<Contact>& contacts) {
+    Vec3 normal;
+    for (const Contact& contact : contacts) {
+        normal += contact.normal;
+    }
+
+    if (normal.lengthSquared() <= 0.000001f) {
+        return Vec3(0.0f, 1.0f, 0.0f);
+    }
+
+    return normal.normalized();
+}
+
+float tangentDistanceSquared(const Contact& a, const Contact& b, const Vec3& normal) {
+    const Vec3 delta = a.point - b.point;
+    const Vec3 tangentDelta = delta - normal * delta.dot(normal);
+    return tangentDelta.lengthSquared();
+}
+
+bool contactSelectionTieBreaksBefore(const Contact& candidate,
+                                     const Contact& currentBest) {
+    if (candidate.penetrationDepth > currentBest.penetrationDepth + 0.000001f) {
+        return true;
+    }
+
+    if (candidate.penetrationDepth < currentBest.penetrationDepth - 0.000001f) {
+        return false;
+    }
+
+    if (static_cast<int>(candidate.feature.type) != static_cast<int>(currentBest.feature.type)) {
+        return static_cast<int>(candidate.feature.type) < static_cast<int>(currentBest.feature.type);
+    }
+
+    const int candidateFeatures[4] = {
+        candidate.feature.featureA,
+        candidate.feature.featureB,
+        candidate.feature.featureC,
+        candidate.feature.featureD
+    };
+    const int currentFeatures[4] = {
+        currentBest.feature.featureA,
+        currentBest.feature.featureB,
+        currentBest.feature.featureC,
+        currentBest.feature.featureD
+    };
+
+    for (int i = 0; i < 4; ++i) {
+        if (candidateFeatures[i] != currentFeatures[i]) {
+            return candidateFeatures[i] < currentFeatures[i];
+        }
+    }
+
+    if (candidate.point.x != currentBest.point.x) {
+        return candidate.point.x < currentBest.point.x;
+    }
+
+    if (candidate.point.y != currentBest.point.y) {
+        return candidate.point.y < currentBest.point.y;
+    }
+
+    return candidate.point.z < currentBest.point.z;
+}
+
+std::vector<Contact> uniqueManifoldContacts(const std::vector<Contact>& contacts) {
+    std::vector<Contact> uniqueContacts;
+    uniqueContacts.reserve(contacts.size());
+
+    for (const Contact& contact : contacts) {
+        bool merged = false;
+        for (Contact& existing : uniqueContacts) {
+            if (!isDuplicateManifoldContact(contact, existing)) {
+                continue;
+            }
+
+            if (contactSelectionTieBreaksBefore(contact, existing)) {
+                existing = contact;
+            }
+            merged = true;
+            break;
+        }
+
+        if (!merged) {
+            uniqueContacts.push_back(contact);
+        }
+    }
+
+    return uniqueContacts;
+}
+
+std::vector<Contact> reduceManifoldContacts(const std::vector<Contact>& contacts,
+                                            std::size_t maxContacts) {
+    std::vector<Contact> uniqueContacts = uniqueManifoldContacts(contacts);
+    if (uniqueContacts.size() <= maxContacts) {
+        return uniqueContacts;
+    }
+
+    const Vec3 normal = averageContactNormal(uniqueContacts);
+    std::vector<Contact> selected;
+    selected.reserve(maxContacts);
+    std::vector<bool> used(uniqueContacts.size(), false);
+
+    std::size_t deepestIndex = 0;
+    for (std::size_t i = 1; i < uniqueContacts.size(); ++i) {
+        if (contactSelectionTieBreaksBefore(uniqueContacts[i], uniqueContacts[deepestIndex])) {
+            deepestIndex = i;
+        }
+    }
+
+    selected.push_back(uniqueContacts[deepestIndex]);
+    used[deepestIndex] = true;
+
+    while (selected.size() < maxContacts) {
+        std::size_t bestIndex = uniqueContacts.size();
+        float bestDistance = -1.0f;
+
+        for (std::size_t i = 0; i < uniqueContacts.size(); ++i) {
+            if (used[i]) {
+                continue;
+            }
+
+            float minDistance = 3.402823466e+38f;
+            for (const Contact& selectedContact : selected) {
+                minDistance =
+                    std::min(minDistance,
+                             tangentDistanceSquared(uniqueContacts[i], selectedContact, normal));
+            }
+
+            const bool betterDistance = minDistance > bestDistance + 0.000001f;
+            const bool sameDistanceBetterContact =
+                std::fabs(minDistance - bestDistance) <= 0.000001f &&
+                (bestIndex == uniqueContacts.size() ||
+                 contactSelectionTieBreaksBefore(uniqueContacts[i], uniqueContacts[bestIndex]));
+            if (betterDistance || sameDistanceBetterContact) {
+                bestDistance = minDistance;
+                bestIndex = i;
+            }
+        }
+
+        if (bestIndex == uniqueContacts.size()) {
+            break;
+        }
+
+        selected.push_back(uniqueContacts[bestIndex]);
+        used[bestIndex] = true;
+    }
+
+    return selected;
+}
+
+void reduceContactRange(std::vector<Contact>& contacts, std::size_t firstContact) {
+    constexpr std::size_t maxContactsPerManifold = 4;
+    if (contacts.size() <= firstContact) {
+        return;
+    }
+
+    std::vector<Contact> manifoldContacts(
+        contacts.begin() + static_cast<std::ptrdiff_t>(firstContact),
+        contacts.end());
+    std::vector<Contact> reducedContacts =
+        reduceManifoldContacts(manifoldContacts, maxContactsPerManifold);
+
+    contacts.erase(contacts.begin() + static_cast<std::ptrdiff_t>(firstContact), contacts.end());
+    contacts.insert(contacts.end(), reducedContacts.begin(), reducedContacts.end());
+    normalizeContactWeights(contacts, firstContact);
+}
+
 void appendBoxPlaneContacts(RigidBody& boxBody,
                             RigidBody& planeBody,
                             const Contact& referenceContact,
@@ -1007,6 +1221,411 @@ bool capsuleEndpointBoxContact(RigidBody& capsuleBody,
     return true;
 }
 
+struct CapsuleFaceClipFeature {
+    int capsuleFeature = kCapsuleSideFeature;
+    int clipBoundaryFeature = -1;
+};
+
+struct CapsuleFaceClipRange {
+    float minT = 0.0f;
+    float maxT = 1.0f;
+    CapsuleFaceClipFeature minFeature{kCapsuleStartFeature, -1};
+    CapsuleFaceClipFeature maxFeature{kCapsuleEndFeature, -1};
+};
+
+void setClipMin(CapsuleFaceClipRange& range,
+                float t,
+                const CapsuleFaceClipFeature& feature) {
+    if (t > range.minT + 0.000001f) {
+        range.minT = t;
+        range.minFeature = feature;
+    }
+}
+
+void setClipMax(CapsuleFaceClipRange& range,
+                float t,
+                const CapsuleFaceClipFeature& feature) {
+    if (t < range.maxT - 0.000001f) {
+        range.maxT = t;
+        range.maxFeature = feature;
+    }
+}
+
+bool clipLineRangeGreaterEqual(CapsuleFaceClipRange& range,
+                               float startValue,
+                               float directionValue,
+                               float minValue,
+                               const CapsuleFaceClipFeature& feature) {
+    constexpr float epsilon = 0.000001f;
+    if (std::fabs(directionValue) <= epsilon) {
+        return startValue >= minValue - 0.0001f;
+    }
+
+    const float t = (minValue - startValue) / directionValue;
+    if (directionValue > 0.0f) {
+        setClipMin(range, t, feature);
+    } else {
+        setClipMax(range, t, feature);
+    }
+
+    return range.minT <= range.maxT + 0.000001f;
+}
+
+bool clipLineRangeLessEqual(CapsuleFaceClipRange& range,
+                            float startValue,
+                            float directionValue,
+                            float maxValue,
+                            const CapsuleFaceClipFeature& feature) {
+    constexpr float epsilon = 0.000001f;
+    if (std::fabs(directionValue) <= epsilon) {
+        return startValue <= maxValue + 0.0001f;
+    }
+
+    const float t = (maxValue - startValue) / directionValue;
+    if (directionValue > 0.0f) {
+        setClipMax(range, t, feature);
+    } else {
+        setClipMin(range, t, feature);
+    }
+
+    return range.minT <= range.maxT + 0.000001f;
+}
+
+int boxFaceEdgeFeatureCode(const BoxShape& box,
+                           const FaceInfo& face,
+                           int boundaryAxis,
+                           float boundarySign) {
+    int edgeAxis = 0;
+    for (int axis = 0; axis < 3; ++axis) {
+        if (axis != face.axis && axis != boundaryAxis) {
+            edgeAxis = axis;
+            break;
+        }
+    }
+
+    Vec3 localPointOnEdge;
+    localPointOnEdge =
+        withComponent(localPointOnEdge, face.axis, face.sign * halfExtentComponent(box, face.axis));
+    localPointOnEdge =
+        withComponent(localPointOnEdge, boundaryAxis, boundarySign * halfExtentComponent(box, boundaryAxis));
+
+    return boxEdgeFeatureCode(boxEdgeId(edgeAxis, localPointOnEdge));
+}
+
+std::vector<BoxLocalEdge> boxLocalEdges(const BoxShape& box) {
+    std::vector<BoxLocalEdge> edges;
+    edges.reserve(12);
+
+    const float signs[2] = {-1.0f, 1.0f};
+    for (int edgeAxis = 0; edgeAxis < 3; ++edgeAxis) {
+        const int firstFixedAxis = edgeAxis == 0 ? 1 : 0;
+        const int secondFixedAxis = edgeAxis == 2 ? 1 : 2;
+
+        for (float firstSign : signs) {
+            for (float secondSign : signs) {
+                Vec3 startLocal;
+                Vec3 endLocal;
+                startLocal =
+                    withComponent(startLocal, edgeAxis, -halfExtentComponent(box, edgeAxis));
+                endLocal =
+                    withComponent(endLocal, edgeAxis, halfExtentComponent(box, edgeAxis));
+                startLocal = withComponent(
+                    startLocal,
+                    firstFixedAxis,
+                    firstSign * halfExtentComponent(box, firstFixedAxis));
+                endLocal = withComponent(
+                    endLocal,
+                    firstFixedAxis,
+                    firstSign * halfExtentComponent(box, firstFixedAxis));
+                startLocal = withComponent(
+                    startLocal,
+                    secondFixedAxis,
+                    secondSign * halfExtentComponent(box, secondFixedAxis));
+                endLocal = withComponent(
+                    endLocal,
+                    secondFixedAxis,
+                    secondSign * halfExtentComponent(box, secondFixedAxis));
+
+                const int edgeId = boxEdgeId(edgeAxis, startLocal);
+                edges.push_back(BoxLocalEdge{
+                    Segment{startLocal, endLocal},
+                    edgeAxis,
+                    edgeId,
+                    boxEdgeFeatureCode(edgeId),
+                    boxCornerId(startLocal),
+                    boxCornerId(endLocal)
+                });
+            }
+        }
+    }
+
+    return edges;
+}
+
+struct CapsuleBoxEdgeCandidate {
+    BoxLocalEdge edge;
+    SegmentClosestPoints closest;
+    float distanceSquared = 3.402823466e+38f;
+    float axisAlignment = 0.0f;
+};
+
+CapsuleBoxEdgeCandidate bestCapsuleBoxEdgeCandidate(const Segment& localSegment,
+                                                    const BoxShape& box) {
+    const Vec3 capsuleDirection = localSegment.end - localSegment.start;
+    const float capsuleLengthSquared = capsuleDirection.lengthSquared();
+    CapsuleBoxEdgeCandidate best;
+
+    for (const BoxLocalEdge& edge : boxLocalEdges(box)) {
+        const SegmentClosestPoints closest =
+            closestPointsBetweenSegmentsWithParameters(localSegment, edge.segment);
+        const float distanceSquared = (closest.pointA - closest.pointB).lengthSquared();
+        const Vec3 edgeDirection = edge.segment.end - edge.segment.start;
+        const float edgeLengthSquared = edgeDirection.lengthSquared();
+        float alignment = 0.0f;
+        if (capsuleLengthSquared > 0.000001f && edgeLengthSquared > 0.000001f) {
+            alignment = std::fabs(capsuleDirection.dot(edgeDirection)) /
+                        std::sqrt(capsuleLengthSquared * edgeLengthSquared);
+        }
+
+        const bool closer = distanceSquared < best.distanceSquared - 0.000001f;
+        const bool sameDistanceBetterAlignment =
+            std::fabs(distanceSquared - best.distanceSquared) <= 0.000001f &&
+            alignment > best.axisAlignment;
+        if (closer || sameDistanceBetterAlignment) {
+            best.edge = edge;
+            best.closest = closest;
+            best.distanceSquared = distanceSquared;
+            best.axisAlignment = alignment;
+        }
+    }
+
+    return best;
+}
+
+int boxEdgeBoundaryFeature(const BoxLocalEdge& edge, float edgeParameter, int ordinal) {
+    if (edgeParameter <= 0.001f) {
+        return boxVertexFeatureCode(edge.startCorner);
+    }
+
+    if (edgeParameter >= 0.999f) {
+        return boxVertexFeatureCode(edge.endCorner);
+    }
+
+    return kCapsuleBoxOrdinalClipFeatureBase + ordinal;
+}
+
+ContactFeature capsuleBoxSideEdgeFeature(const BoxLocalEdge& edge,
+                                         float capsuleParameter,
+                                         float edgeParameter,
+                                         int ordinal) {
+    int capsuleBoundaryFeature = capsuleFeatureAtParameter(capsuleParameter);
+    if (capsuleBoundaryFeature == kCapsuleSideFeature) {
+        capsuleBoundaryFeature = kCapsuleBoxOrdinalClipFeatureBase + ordinal;
+    }
+
+    return ContactFeature{
+        ContactFeatureType::CapsuleBox,
+        kCapsuleSideFeature,
+        edge.featureCode,
+        capsuleBoundaryFeature,
+        boxEdgeBoundaryFeature(edge, edgeParameter, ordinal)
+    };
+}
+
+bool appendCapsuleBoxSideFaceContacts(RigidBody& capsuleBody,
+                                      RigidBody& boxBody,
+                                      const CapsuleShape& capsule,
+                                      const BoxShape& box,
+                                      const Contact& referenceContact,
+                                      std::vector<Contact>& contacts) {
+    if (referenceContact.feature.featureA != kCapsuleSideFeature) {
+        return false;
+    }
+
+    const FaceInfo referenceFace = selectFace(boxBody, referenceContact.normal);
+    if (referenceFace.alignment < 0.85f) {
+        return false;
+    }
+
+    const Segment worldSegment = capsuleSegment(capsuleBody, capsule);
+    const Segment localSegment{
+        worldToBoxLocal(boxBody, worldSegment.start),
+        worldToBoxLocal(boxBody, worldSegment.end)
+    };
+    const Vec3 localDirection = localSegment.end - localSegment.start;
+    const float lengthSquared = localDirection.lengthSquared();
+    if (lengthSquared <= 0.000001f) {
+        return false;
+    }
+
+    const Vec3 localAxis = localDirection / std::sqrt(lengthSquared);
+    if (std::fabs(component(localAxis, referenceFace.axis)) > 0.45f) {
+        return false;
+    }
+
+    CapsuleFaceClipRange range;
+    const std::array<int, 2> tangents = tangentAxesForFace(referenceFace.axis);
+
+    for (int tangentAxis : tangents) {
+        const float limit = halfExtentComponent(box, tangentAxis);
+        const float startValue = component(localSegment.start, tangentAxis);
+        const float directionValue = component(localDirection, tangentAxis);
+
+        const CapsuleFaceClipFeature lowerFeature{
+            kCapsuleSideFeature,
+            boxFaceEdgeFeatureCode(box, referenceFace, tangentAxis, -1.0f)
+        };
+        const CapsuleFaceClipFeature upperFeature{
+            kCapsuleSideFeature,
+            boxFaceEdgeFeatureCode(box, referenceFace, tangentAxis, 1.0f)
+        };
+
+        if (!clipLineRangeGreaterEqual(range, startValue, directionValue, -limit, lowerFeature) ||
+            !clipLineRangeLessEqual(range, startValue, directionValue, limit, upperFeature)) {
+            return false;
+        }
+    }
+
+    const float faceExtent = halfExtentComponent(box, referenceFace.axis);
+    const float startSignedDistance =
+        component(localSegment.start, referenceFace.axis) * referenceFace.sign - faceExtent;
+    const float directionSignedDistance =
+        component(localDirection, referenceFace.axis) * referenceFace.sign;
+    const CapsuleFaceClipFeature radiusClipFeature{
+        kCapsuleSideFeature,
+        kCapsuleBoxRadiusClipFeature
+    };
+    if (!clipLineRangeLessEqual(
+            range,
+            startSignedDistance,
+            directionSignedDistance,
+            capsule.radius,
+            radiusClipFeature)) {
+        return false;
+    }
+
+    range.minT = clampFloat(range.minT, 0.0f, 1.0f);
+    range.maxT = clampFloat(range.maxT, 0.0f, 1.0f);
+    if (range.maxT < range.minT - 0.000001f) {
+        return false;
+    }
+
+    const std::size_t firstContact = contacts.size();
+    const float parameters[2] = {range.minT, range.maxT};
+    const CapsuleFaceClipFeature features[2] = {range.minFeature, range.maxFeature};
+    const Vec3 localNormal = withComponent(Vec3(), referenceFace.axis, referenceFace.sign);
+    const Vec3 worldNormal = boxBody.getOrientation().rotate(localNormal).normalized();
+
+    for (int i = 0; i < 2; ++i) {
+        if (i == 1 && std::fabs(parameters[1] - parameters[0]) <= 0.001f) {
+            continue;
+        }
+
+        const Vec3 localCenter = localSegment.start + localDirection * parameters[i];
+        const float signedDistance =
+            component(localCenter, referenceFace.axis) * referenceFace.sign - faceExtent;
+        if (signedDistance >= capsule.radius + 0.0001f) {
+            continue;
+        }
+
+        Vec3 contactLocalPoint = localCenter - localNormal * signedDistance;
+        contactLocalPoint =
+            withComponent(contactLocalPoint, referenceFace.axis, referenceFace.sign * faceExtent);
+
+        Contact contact = referenceContact;
+        contact.point = boxLocalToWorld(boxBody, contactLocalPoint);
+        contact.normal = worldNormal;
+        contact.penetrationDepth = std::max(0.0f, capsule.radius - signedDistance);
+        contact.feature = capsuleBoxSideClipFeature(
+            boxFeatureOnReferenceFace(contactLocalPoint, box, referenceFace),
+            features[i].capsuleFeature,
+            features[i].clipBoundaryFeature,
+            i);
+        addUniqueContact(contacts, contact);
+    }
+
+    return contacts.size() > firstContact;
+}
+
+bool appendCapsuleBoxSideEdgeContacts(RigidBody& capsuleBody,
+                                      RigidBody& boxBody,
+                                      const CapsuleShape& capsule,
+                                      const BoxShape& box,
+                                      const Contact& referenceContact,
+                                      const Segment& localSegment,
+                                      std::vector<Contact>& contacts) {
+    if (referenceContact.feature.featureA != kCapsuleSideFeature) {
+        return false;
+    }
+
+    const Vec3 capsuleDirection = localSegment.end - localSegment.start;
+    const float capsuleLengthSquared = capsuleDirection.lengthSquared();
+    if (capsuleLengthSquared <= 0.000001f) {
+        return false;
+    }
+
+    const CapsuleBoxEdgeCandidate candidate = bestCapsuleBoxEdgeCandidate(localSegment, box);
+    if (candidate.axisAlignment < 0.94f ||
+        candidate.distanceSquared >= capsule.radius * capsule.radius + 0.000001f) {
+        return false;
+    }
+
+    const Vec3 edgeDirection = candidate.edge.segment.end - candidate.edge.segment.start;
+    const float edgeLengthSquared = edgeDirection.lengthSquared();
+    if (edgeLengthSquared <= 0.000001f) {
+        return false;
+    }
+
+    const float edgeStartOnCapsule =
+        (candidate.edge.segment.start - localSegment.start).dot(capsuleDirection) /
+        capsuleLengthSquared;
+    const float edgeEndOnCapsule =
+        (candidate.edge.segment.end - localSegment.start).dot(capsuleDirection) /
+        capsuleLengthSquared;
+    float minT = std::max(0.0f, std::min(edgeStartOnCapsule, edgeEndOnCapsule));
+    float maxT = std::min(1.0f, std::max(edgeStartOnCapsule, edgeEndOnCapsule));
+    minT = clampFloat(minT, 0.0f, 1.0f);
+    maxT = clampFloat(maxT, 0.0f, 1.0f);
+
+    if (maxT - minT <= 0.001f) {
+        return false;
+    }
+
+    const std::size_t firstContact = contacts.size();
+    const float parameters[2] = {minT, maxT};
+    const Vec3 localFallbackNormal =
+        boxBody.getOrientation().conjugated().rotate(referenceContact.normal).normalized();
+
+    for (int i = 0; i < 2; ++i) {
+        const float capsuleParameter = parameters[i];
+        const Vec3 capsulePoint = localSegment.start + capsuleDirection * capsuleParameter;
+        const SegmentPoint edgePoint =
+            closestPointOnSegmentWithParameter(candidate.edge.segment, capsulePoint);
+        const Vec3 delta = capsulePoint - edgePoint.point;
+        const float distanceSquared = delta.lengthSquared();
+        if (distanceSquared >= capsule.radius * capsule.radius + 0.000001f) {
+            continue;
+        }
+
+        const float distance = std::sqrt(distanceSquared);
+        const Vec3 localNormal =
+            distance > 0.0001f ? delta / distance : localFallbackNormal;
+
+        Contact contact = referenceContact;
+        contact.point = boxLocalToWorld(boxBody, edgePoint.point);
+        contact.normal = boxBody.getOrientation().rotate(localNormal).normalized();
+        contact.penetrationDepth = std::max(0.0f, capsule.radius - distance);
+        contact.feature = capsuleBoxSideEdgeFeature(
+            candidate.edge,
+            capsuleParameter,
+            edgePoint.parameter,
+            i);
+        addUniqueContact(contacts, contact);
+    }
+
+    return contacts.size() > firstContact;
+}
+
 void appendCapsuleBoxContacts(RigidBody& capsuleBody,
                               RigidBody& boxBody,
                               const Contact& referenceContact,
@@ -1021,17 +1640,38 @@ void appendCapsuleBoxContacts(RigidBody& capsuleBody,
     const Vec3 localEndpoints[2] = {localSegment.start, localSegment.end};
     const std::size_t firstContact = contacts.size();
 
-    for (int i = 0; i < 2; ++i) {
-        Contact contact;
-        if (capsuleEndpointBoxContact(
-                capsuleBody,
-                boxBody,
-                *capsule,
-                *box,
-                localEndpoints[i],
-                static_cast<float>(i),
-                contact)) {
-            addUniqueContact(contacts, contact);
+    appendCapsuleBoxSideFaceContacts(
+        capsuleBody,
+        boxBody,
+        *capsule,
+        *box,
+        referenceContact,
+        contacts);
+
+    if (contacts.size() < firstContact + 2) {
+        appendCapsuleBoxSideEdgeContacts(
+            capsuleBody,
+            boxBody,
+            *capsule,
+            *box,
+            referenceContact,
+            localSegment,
+            contacts);
+    }
+
+    if (contacts.size() < firstContact + 2) {
+        for (int i = 0; i < 2; ++i) {
+            Contact contact;
+            if (capsuleEndpointBoxContact(
+                    capsuleBody,
+                    boxBody,
+                    *capsule,
+                    *box,
+                    localEndpoints[i],
+                    static_cast<float>(i),
+                    contact)) {
+                addUniqueContact(contacts, contact);
+            }
         }
     }
 
@@ -1470,6 +2110,10 @@ void detectContacts(RigidBody& bodyA, RigidBody& bodyB, std::vector<Contact>& co
         return;
     }
 
+    const std::size_t firstContact = contacts.size();
+    const auto finishManifold = [&]() {
+        reduceContactRange(contacts, firstContact);
+    };
     const ShapeType typeA = bodyA.getShape()->getType();
     const ShapeType typeB = bodyB.getShape()->getType();
 
@@ -1478,6 +2122,7 @@ void detectContacts(RigidBody& bodyA, RigidBody& bodyB, std::vector<Contact>& co
         if (detectBoxPlaneContact(bodyA, bodyB, contact)) {
             appendBoxPlaneContacts(bodyA, bodyB, contact, contacts);
         }
+        finishManifold();
         return;
     }
 
@@ -1486,6 +2131,7 @@ void detectContacts(RigidBody& bodyA, RigidBody& bodyB, std::vector<Contact>& co
         if (detectBoxPlaneContact(bodyB, bodyA, contact)) {
             appendBoxPlaneContacts(bodyB, bodyA, contact, contacts);
         }
+        finishManifold();
         return;
     }
 
@@ -1494,6 +2140,7 @@ void detectContacts(RigidBody& bodyA, RigidBody& bodyB, std::vector<Contact>& co
         if (detectCapsulePlaneContact(bodyA, bodyB, contact)) {
             appendCapsulePlaneContacts(bodyA, bodyB, contact, contacts);
         }
+        finishManifold();
         return;
     }
 
@@ -1502,6 +2149,7 @@ void detectContacts(RigidBody& bodyA, RigidBody& bodyB, std::vector<Contact>& co
         if (detectCapsulePlaneContact(bodyB, bodyA, contact)) {
             appendCapsulePlaneContacts(bodyB, bodyA, contact, contacts);
         }
+        finishManifold();
         return;
     }
 
@@ -1510,6 +2158,7 @@ void detectContacts(RigidBody& bodyA, RigidBody& bodyB, std::vector<Contact>& co
         if (detectCapsuleBoxContact(bodyA, bodyB, contact)) {
             appendCapsuleBoxContacts(bodyA, bodyB, contact, contacts);
         }
+        finishManifold();
         return;
     }
 
@@ -1518,6 +2167,7 @@ void detectContacts(RigidBody& bodyA, RigidBody& bodyB, std::vector<Contact>& co
         if (detectCapsuleBoxContact(bodyB, bodyA, contact)) {
             appendCapsuleBoxContacts(bodyB, bodyA, contact, contacts);
         }
+        finishManifold();
         return;
     }
 
@@ -1526,6 +2176,7 @@ void detectContacts(RigidBody& bodyA, RigidBody& bodyB, std::vector<Contact>& co
         if (detectCapsuleCapsuleContact(bodyA, bodyB, contact)) {
             appendCapsuleCapsuleContacts(bodyA, bodyB, contact, contacts);
         }
+        finishManifold();
         return;
     }
 
@@ -1534,6 +2185,7 @@ void detectContacts(RigidBody& bodyA, RigidBody& bodyB, std::vector<Contact>& co
         if (detectBoxBoxContactInfo(bodyA, bodyB, contactInfo)) {
             appendBoxBoxContacts(bodyA, bodyB, contactInfo.contact, contactInfo.axis, contacts);
         }
+        finishManifold();
         return;
     }
 
@@ -1541,6 +2193,7 @@ void detectContacts(RigidBody& bodyA, RigidBody& bodyB, std::vector<Contact>& co
     if (detectContact(bodyA, bodyB, contact)) {
         contacts.push_back(contact);
     }
+    finishManifold();
 }
 
 bool detectSphereSphereContact(RigidBody& bodyA, RigidBody& bodyB, Contact& outContact) {

@@ -21,6 +21,8 @@ constexpr float kNormalBlockDotThreshold = 0.995f;
 constexpr float kMinNormalBlockRelativeDeterminant = 0.0001f;
 constexpr float kNormalBlockVelocityTolerance = 0.0001f;
 constexpr float kMinBlockPointDistanceSquared = 0.000001f;
+constexpr float kFrictionBlockVelocityTolerance = 0.0005f;
+constexpr int kFrictionBlockProjectionIterations = 4;
 
 int quantize(float value, float step) {
     return static_cast<int>(std::lround(value / step));
@@ -28,6 +30,10 @@ int quantize(float value, float step) {
 
 void hashCombine(std::size_t& seed, std::size_t value) {
     seed ^= value + 0x9e3779b9u + (seed << 6) + (seed >> 2);
+}
+
+BodyId bodyId(const RigidBody* body) {
+    return body ? body->getId() : 0;
 }
 
 float combinedRestitution(const RigidBody& bodyA, const RigidBody* bodyB) {
@@ -127,56 +133,176 @@ void setContactTangent(ContactConstraint& constraint, const Vec3& tangent) {
     constraint.tangent = tangent;
 }
 
-float solverBodyNormalResponse(const SolverBody& body,
-                               const Vec3& rowPoint,
-                               const Vec3& rowNormal,
-                               const Vec3& columnPoint,
-                               const Vec3& columnNormal) {
+float solverBodyConstraintResponse(const SolverBody& body,
+                                   const Vec3& rowPoint,
+                                   const Vec3& rowDirection,
+                                   const Vec3& columnPoint,
+                                   const Vec3& columnDirection) {
     if (body.isStatic) {
         return 0.0f;
     }
 
     const Vec3 rowRadius = rowPoint - body.position;
     const Vec3 columnRadius = columnPoint - body.position;
-    const Vec3 columnAngularAxis = columnRadius.cross(columnNormal);
+    const Vec3 columnAngularAxis = columnRadius.cross(columnDirection);
     const Vec3 weightedColumnAngularAxis =
         body.worldInvInertia * columnAngularAxis;
 
-    return body.invMass * columnNormal.dot(rowNormal) +
-           weightedColumnAngularAxis.cross(rowRadius).dot(rowNormal);
+    return body.invMass * columnDirection.dot(rowDirection) +
+           weightedColumnAngularAxis.cross(rowRadius).dot(rowDirection);
 }
 
-float normalMatrixElement(const ConstraintSolverWorkspace& workspace,
-                          const ContactConstraint& row,
-                          const ContactConstraint& column) {
+float constraintMatrixElement(const ConstraintSolverWorkspace& workspace,
+                              const ContactConstraint& row,
+                              const Vec3& rowDirection,
+                              const ContactConstraint& column,
+                              const Vec3& columnDirection) {
     const SolverBody& rowBodyA =
         workspace.bodies[static_cast<std::size_t>(row.bodyA)];
     const SolverBody* rowBodyB =
         row.bodyB >= 0 ? &workspace.bodies[static_cast<std::size_t>(row.bodyB)]
                        : nullptr;
 
-    float response = solverBodyNormalResponse(
+    float response = solverBodyConstraintResponse(
         rowBodyA,
         row.point,
-        row.normal,
+        rowDirection,
         column.point,
-        column.normal);
+        columnDirection);
 
     if (rowBodyB) {
-        response += solverBodyNormalResponse(
+        response += solverBodyConstraintResponse(
             *rowBodyB,
             row.point,
-            row.normal,
+            rowDirection,
             column.point,
-            column.normal);
+            columnDirection);
     }
 
     return response;
 }
 
+float normalMatrixElement(const ConstraintSolverWorkspace& workspace,
+                          const ContactConstraint& row,
+                          const ContactConstraint& column) {
+    return constraintMatrixElement(
+        workspace,
+        row,
+        row.normal,
+        column,
+        column.normal);
+}
+
+float tangentMatrixElement(const ConstraintSolverWorkspace& workspace,
+                           const ContactConstraint& row,
+                           const ContactConstraint& column,
+                           const Vec3& tangent) {
+    return constraintMatrixElement(workspace, row, tangent, column, tangent);
+}
+
 bool isNormalBlockFeature(ContactFeatureType featureType) {
     return featureType == ContactFeatureType::BoxPlaneCorner ||
            featureType == ContactFeatureType::BoxBoxFace;
+}
+
+int contactFeatureTypeOrder(const Contact& contact) {
+    return static_cast<int>(contact.feature.type);
+}
+
+int contactFeatureComponent(const Contact& contact, int index) {
+    switch (index) {
+    case 0:
+        return contact.feature.featureA;
+    case 1:
+        return contact.feature.featureB;
+    case 2:
+        return contact.feature.featureC;
+    case 3:
+        return contact.feature.featureD;
+    default:
+        return -1;
+    }
+}
+
+bool contactLess(const Contact* lhs, const Contact* rhs) {
+    if (lhs == rhs) {
+        return false;
+    }
+
+    const BodyId lhsBodyA = bodyId(lhs->bodyA);
+    const BodyId rhsBodyA = bodyId(rhs->bodyA);
+    if (lhsBodyA != rhsBodyA) {
+        return lhsBodyA < rhsBodyA;
+    }
+
+    const BodyId lhsBodyB = bodyId(lhs->bodyB);
+    const BodyId rhsBodyB = bodyId(rhs->bodyB);
+    if (lhsBodyB != rhsBodyB) {
+        return lhsBodyB < rhsBodyB;
+    }
+
+    const int lhsType = contactFeatureTypeOrder(*lhs);
+    const int rhsType = contactFeatureTypeOrder(*rhs);
+    if (lhsType != rhsType) {
+        return lhsType < rhsType;
+    }
+
+    for (int i = 0; i < 4; ++i) {
+        const int lhsFeature = contactFeatureComponent(*lhs, i);
+        const int rhsFeature = contactFeatureComponent(*rhs, i);
+        if (lhsFeature != rhsFeature) {
+            return lhsFeature < rhsFeature;
+        }
+    }
+
+    const int lhsPointX = quantize(lhs->point.x, kContactPointQuantization);
+    const int rhsPointX = quantize(rhs->point.x, kContactPointQuantization);
+    if (lhsPointX != rhsPointX) {
+        return lhsPointX < rhsPointX;
+    }
+
+    const int lhsPointY = quantize(lhs->point.y, kContactPointQuantization);
+    const int rhsPointY = quantize(rhs->point.y, kContactPointQuantization);
+    if (lhsPointY != rhsPointY) {
+        return lhsPointY < rhsPointY;
+    }
+
+    const int lhsPointZ = quantize(lhs->point.z, kContactPointQuantization);
+    const int rhsPointZ = quantize(rhs->point.z, kContactPointQuantization);
+    if (lhsPointZ != rhsPointZ) {
+        return lhsPointZ < rhsPointZ;
+    }
+
+    const int lhsNormalX = quantize(lhs->normal.x, kContactNormalQuantization);
+    const int rhsNormalX = quantize(rhs->normal.x, kContactNormalQuantization);
+    if (lhsNormalX != rhsNormalX) {
+        return lhsNormalX < rhsNormalX;
+    }
+
+    const int lhsNormalY = quantize(lhs->normal.y, kContactNormalQuantization);
+    const int rhsNormalY = quantize(rhs->normal.y, kContactNormalQuantization);
+    if (lhsNormalY != rhsNormalY) {
+        return lhsNormalY < rhsNormalY;
+    }
+
+    const int lhsNormalZ = quantize(lhs->normal.z, kContactNormalQuantization);
+    const int rhsNormalZ = quantize(rhs->normal.z, kContactNormalQuantization);
+    if (lhsNormalZ != rhsNormalZ) {
+        return lhsNormalZ < rhsNormalZ;
+    }
+
+    return false;
+}
+
+std::vector<const Contact*> sortedContactPointers(const std::vector<Contact>& contacts) {
+    std::vector<const Contact*> sortedContacts;
+    sortedContacts.reserve(contacts.size());
+    for (const Contact& contact : contacts) {
+        sortedContacts.push_back(&contact);
+    }
+
+    std::stable_sort(sortedContacts.begin(), sortedContacts.end(), contactLess);
+    return sortedContacts;
 }
 
 void applyImpulseAtPoint(SolverBody& bodyA,
@@ -274,8 +400,11 @@ void buildContactConstraints(const std::vector<Contact>& contacts,
     workspace.contacts.reserve(contacts.size());
 
     SolverBodyRegistry registry(workspace);
+    const std::vector<const Contact*> orderedContacts =
+        sortedContactPointers(contacts);
 
-    for (const Contact& contact : contacts) {
+    for (const Contact* contactPtr : orderedContacts) {
+        const Contact& contact = *contactPtr;
         if (!contact.bodyA) {
             continue;
         }
@@ -328,6 +457,12 @@ private:
         std::size_t second = 0;
     };
 
+    struct FrictionBlockResult {
+        float firstImpulse = 0.0f;
+        float secondImpulse = 0.0f;
+        float residualSquared = 0.0f;
+    };
+
 public:
     void solve(ConstraintSolverWorkspace& workspace,
                int iterations,
@@ -369,7 +504,26 @@ public:
                 solveNormalContact(workspace, constraint);
             }
 
-            for (ContactConstraint& constraint : workspace.contacts) {
+            for (std::size_t i = 0; i < workspace.contacts.size(); ++i) {
+                ContactConstraint& constraint = workspace.contacts[i];
+
+                const int blockIndex = blockForContact[i];
+                if (blockIndex >= 0) {
+                    const NormalBlock& block =
+                        normalBlocks[static_cast<std::size_t>(blockIndex)];
+                    if (block.first == i) {
+                        if (solveFrictionBlock(workspace, block)) {
+                            ++stats.frictionBlockSolves;
+                        } else {
+                            solveFriction(workspace,
+                                          workspace.contacts[block.first]);
+                            solveFriction(workspace,
+                                          workspace.contacts[block.second]);
+                        }
+                    }
+                    continue;
+                }
+
                 solveFriction(workspace, constraint);
             }
         }
@@ -463,8 +617,8 @@ private:
         }
     }
 
-    float relativeNormalVelocity(const ConstraintSolverWorkspace& workspace,
-                                 const ContactConstraint& constraint) const {
+    Vec3 relativeVelocityAtContact(const ConstraintSolverWorkspace& workspace,
+                                   const ContactConstraint& constraint) const {
         const SolverBody& bodyA =
             workspace.bodies[static_cast<std::size_t>(constraint.bodyA)];
         const SolverBody* bodyB =
@@ -474,7 +628,12 @@ private:
 
         const Vec3 velocityA = bodyA.velocityAtPoint(constraint.point);
         const Vec3 velocityB = bodyB ? bodyB->velocityAtPoint(constraint.point) : Vec3();
-        return (velocityA - velocityB).dot(constraint.normal);
+        return velocityA - velocityB;
+    }
+
+    float relativeNormalVelocity(const ConstraintSolverWorkspace& workspace,
+                                 const ContactConstraint& constraint) const {
+        return relativeVelocityAtContact(workspace, constraint).dot(constraint.normal);
     }
 
     void solveNormalContact(ConstraintSolverWorkspace& workspace,
@@ -618,6 +777,246 @@ private:
                 bodyB,
                 second.normal * secondDelta,
                 second.point);
+        }
+
+        return true;
+    }
+
+    bool chooseFrictionBlockTangent(const ConstraintSolverWorkspace& workspace,
+                                    const ContactConstraint& first,
+                                    const ContactConstraint& second,
+                                    Vec3& outTangent) const {
+        const Vec3 firstRelativeVelocity = relativeVelocityAtContact(workspace, first);
+        const Vec3 secondRelativeVelocity = relativeVelocityAtContact(workspace, second);
+        const Vec3 firstTangentVelocity =
+            firstRelativeVelocity -
+            first.normal * firstRelativeVelocity.dot(first.normal);
+        const Vec3 secondTangentVelocity =
+            secondRelativeVelocity -
+            second.normal * secondRelativeVelocity.dot(second.normal);
+        Vec3 tangentVelocity = firstTangentVelocity + secondTangentVelocity;
+
+        if (tangentVelocity.lengthSquared() <= kMinTangentSpeedSquared) {
+            const Vec3 firstPreviousTangent = contactTangent(first);
+            const Vec3 secondPreviousTangent = contactTangent(second);
+            if (firstPreviousTangent.lengthSquared() > kMinTangentSpeedSquared) {
+                tangentVelocity +=
+                    firstPreviousTangent -
+                    first.normal * firstPreviousTangent.dot(first.normal);
+            }
+            if (secondPreviousTangent.lengthSquared() > kMinTangentSpeedSquared) {
+                tangentVelocity +=
+                    secondPreviousTangent -
+                    second.normal * secondPreviousTangent.dot(second.normal);
+            }
+        }
+
+        if (tangentVelocity.lengthSquared() <= kMinTangentSpeedSquared) {
+            return false;
+        }
+
+        outTangent = tangentVelocity.normalized();
+        return true;
+    }
+
+    float alignTangentImpulse(ContactConstraint& constraint,
+                              const Vec3& tangent) const {
+        const Vec3 previousTangent = contactTangent(constraint);
+        float previousImpulse = contactTangentImpulse(constraint);
+
+        if (previousTangent.lengthSquared() <= kMinTangentSpeedSquared) {
+            if (std::abs(previousImpulse) > kMinSplitImpulseDelta) {
+                previousImpulse = 0.0f;
+                setContactTangentImpulse(constraint, previousImpulse);
+            }
+            setContactTangent(constraint, tangent);
+            return previousImpulse;
+        }
+
+        const float alignment = previousTangent.dot(tangent);
+        if (alignment > 0.95f) {
+            setContactTangent(constraint, tangent);
+            return previousImpulse;
+        }
+
+        if (alignment < -0.95f) {
+            previousImpulse = -previousImpulse;
+            setContactTangentImpulse(constraint, previousImpulse);
+            setContactTangent(constraint, tangent);
+            return previousImpulse;
+        }
+
+        setContactTangentImpulse(constraint, 0.0f);
+        setContactTangent(constraint, tangent);
+        return 0.0f;
+    }
+
+    FrictionBlockResult solveBoundedFrictionBlock(float k11,
+                                                  float k12,
+                                                  float k21,
+                                                  float k22,
+                                                  float freeVelocityFirst,
+                                                  float freeVelocitySecond,
+                                                  float firstLimit,
+                                                  float secondLimit,
+                                                  float initialFirst,
+                                                  float initialSecond) const {
+        FrictionBlockResult result;
+        result.firstImpulse =
+            std::max(-firstLimit, std::min(initialFirst, firstLimit));
+        result.secondImpulse =
+            std::max(-secondLimit, std::min(initialSecond, secondLimit));
+
+        for (int i = 0; i < kFrictionBlockProjectionIterations; ++i) {
+            const float residualFirst =
+                freeVelocityFirst +
+                k11 * result.firstImpulse +
+                k12 * result.secondImpulse;
+            result.firstImpulse =
+                std::max(-firstLimit,
+                         std::min(result.firstImpulse - residualFirst / k11,
+                                  firstLimit));
+
+            const float residualSecond =
+                freeVelocitySecond +
+                k21 * result.firstImpulse +
+                k22 * result.secondImpulse;
+            result.secondImpulse =
+                std::max(-secondLimit,
+                         std::min(result.secondImpulse - residualSecond / k22,
+                                  secondLimit));
+        }
+
+        const float finalResidualFirst =
+            freeVelocityFirst +
+            k11 * result.firstImpulse +
+            k12 * result.secondImpulse;
+        const float finalResidualSecond =
+            freeVelocitySecond +
+            k21 * result.firstImpulse +
+            k22 * result.secondImpulse;
+        result.residualSquared =
+            finalResidualFirst * finalResidualFirst +
+            finalResidualSecond * finalResidualSecond;
+        return result;
+    }
+
+    bool solveFrictionBlock(ConstraintSolverWorkspace& workspace,
+                            const NormalBlock& block) const {
+        ContactConstraint& first = workspace.contacts[block.first];
+        ContactConstraint& second = workspace.contacts[block.second];
+
+        if (first.bodyA != second.bodyA || first.bodyB != second.bodyB) {
+            return false;
+        }
+
+        if (first.normal.dot(second.normal) < kNormalBlockDotThreshold ||
+            (first.point - second.point).lengthSquared() <=
+                kMinBlockPointDistanceSquared) {
+            return false;
+        }
+
+        const float firstNormalImpulse = contactNormalImpulse(first);
+        const float secondNormalImpulse = contactNormalImpulse(second);
+        if (firstNormalImpulse <= 0.0f && secondNormalImpulse <= 0.0f) {
+            return false;
+        }
+
+        if (first.staticFriction <= 0.0f && first.dynamicFriction <= 0.0f &&
+            second.staticFriction <= 0.0f && second.dynamicFriction <= 0.0f) {
+            return false;
+        }
+
+        Vec3 tangent;
+        if (!chooseFrictionBlockTangent(workspace, first, second, tangent)) {
+            return false;
+        }
+
+        const float k11 = tangentMatrixElement(workspace, first, first, tangent);
+        const float k22 = tangentMatrixElement(workspace, second, second, tangent);
+        if (k11 <= kMinEffectiveMassDenominator ||
+            k22 <= kMinEffectiveMassDenominator) {
+            return false;
+        }
+
+        const float k12 = tangentMatrixElement(workspace, first, second, tangent);
+        const float k21 = tangentMatrixElement(workspace, second, first, tangent);
+
+        const float previousFirstImpulse = alignTangentImpulse(first, tangent);
+        const float previousSecondImpulse = alignTangentImpulse(second, tangent);
+
+        const float velocityFirst =
+            relativeVelocityAtContact(workspace, first).dot(tangent);
+        const float velocitySecond =
+            relativeVelocityAtContact(workspace, second).dot(tangent);
+        const float freeVelocityFirst =
+            velocityFirst -
+            k11 * previousFirstImpulse -
+            k12 * previousSecondImpulse;
+        const float freeVelocitySecond =
+            velocitySecond -
+            k21 * previousFirstImpulse -
+            k22 * previousSecondImpulse;
+
+        const float staticLimitFirst =
+            std::max(0.0f, first.staticFriction * firstNormalImpulse);
+        const float staticLimitSecond =
+            std::max(0.0f, second.staticFriction * secondNormalImpulse);
+        const float dynamicLimitFirst =
+            std::max(0.0f, first.dynamicFriction * firstNormalImpulse);
+        const float dynamicLimitSecond =
+            std::max(0.0f, second.dynamicFriction * secondNormalImpulse);
+
+        const FrictionBlockResult staticResult = solveBoundedFrictionBlock(
+            k11,
+            k12,
+            k21,
+            k22,
+            freeVelocityFirst,
+            freeVelocitySecond,
+            staticLimitFirst,
+            staticLimitSecond,
+            previousFirstImpulse,
+            previousSecondImpulse);
+
+        const bool staticCanHold =
+            staticResult.residualSquared <=
+            kFrictionBlockVelocityTolerance * kFrictionBlockVelocityTolerance;
+        const FrictionBlockResult result =
+            staticCanHold
+                ? staticResult
+                : solveBoundedFrictionBlock(k11,
+                                            k12,
+                                            k21,
+                                            k22,
+                                            freeVelocityFirst,
+                                            freeVelocitySecond,
+                                            dynamicLimitFirst,
+                                            dynamicLimitSecond,
+                                            previousFirstImpulse,
+                                            previousSecondImpulse);
+
+        setContactTangentImpulse(first, result.firstImpulse);
+        setContactTangentImpulse(second, result.secondImpulse);
+        setContactTangent(first, tangent);
+        setContactTangent(second, tangent);
+
+        SolverBody& bodyA =
+            workspace.bodies[static_cast<std::size_t>(first.bodyA)];
+        SolverBody* bodyB =
+            first.bodyB >= 0
+                ? &workspace.bodies[static_cast<std::size_t>(first.bodyB)]
+                : nullptr;
+
+        const float firstDelta = result.firstImpulse - previousFirstImpulse;
+        const float secondDelta = result.secondImpulse - previousSecondImpulse;
+
+        if (std::abs(firstDelta) > kMinSplitImpulseDelta) {
+            applyImpulseAtPoint(bodyA, bodyB, tangent * firstDelta, first.point);
+        }
+
+        if (std::abs(secondDelta) > kMinSplitImpulseDelta) {
+            applyImpulseAtPoint(bodyA, bodyB, tangent * secondDelta, second.point);
         }
 
         return true;
@@ -842,8 +1241,8 @@ bool ContactImpulseCache::Key::operator==(const Key& rhs) const {
 }
 
 std::size_t ContactImpulseCache::KeyHash::operator()(const Key& key) const {
-    std::size_t seed = std::hash<const RigidBody*>{}(key.bodyA);
-    hashCombine(seed, std::hash<const RigidBody*>{}(key.bodyB));
+    std::size_t seed = std::hash<BodyId>{}(key.bodyA);
+    hashCombine(seed, std::hash<BodyId>{}(key.bodyB));
     hashCombine(seed, std::hash<bool>{}(key.hasFeature));
     hashCombine(seed, std::hash<int>{}(key.featureType));
     hashCombine(seed, std::hash<int>{}(key.featureA));
@@ -893,8 +1292,8 @@ const ContactImpulse* ContactImpulseCache::findForDebug(const Contact& contact) 
 ContactImpulseCache::Key ContactImpulseCache::makeKey(const Contact& contact) {
     if (contact.feature.isValid()) {
         return Key{
-            contact.bodyA,
-            contact.bodyB,
+            bodyId(contact.bodyA),
+            bodyId(contact.bodyB),
             true,
             static_cast<int>(contact.feature.type),
             contact.feature.featureA,
@@ -905,8 +1304,8 @@ ContactImpulseCache::Key ContactImpulseCache::makeKey(const Contact& contact) {
     }
 
     return Key{
-        contact.bodyA,
-        contact.bodyB,
+        bodyId(contact.bodyA),
+        bodyId(contact.bodyB),
         false,
         static_cast<int>(ContactFeatureType::None),
         -1,

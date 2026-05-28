@@ -23,12 +23,14 @@ struct WorldStats {
     std::size_t velocityContacts = 0;
     std::size_t velocityIslandSolves = 0;
     std::size_t velocityNormalBlockSolves = 0;
+    std::size_t velocityFrictionBlockSolves = 0;
     std::size_t positionIterations = 0;
     std::size_t positionContacts = 0;
     std::size_t positionIslandSolves = 0;
     std::size_t postPositionContacts = 0;
     std::size_t postPositionIslandSolves = 0;
     std::size_t postPositionNormalBlockSolves = 0;
+    std::size_t postPositionFrictionBlockSolves = 0;
     std::size_t warmStartedContacts = 0;
     std::size_t cachedImpulses = 0;
     std::size_t islands = 0;

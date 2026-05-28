@@ -18,6 +18,7 @@
 #include "mpe/Collision/AABB.h"
 #include "mpe/Collision/Broadphase.h"
 #include "mpe/Collision/CollisionDetection.h"
+#include "mpe/Core/Contact.h"
 #include "mpe/Core/RigidBody.h"
 #include "mpe/Core/Shape.h"
 #include "mpe/Core/World.h"
@@ -1245,20 +1246,24 @@ void drawContactOverlay(HDC backDc, const View& view, const std::vector<mpe::Con
             formatFeatureLabel(contact, featureLabel, sizeof(featureLabel));
             const std::size_t pairLifetime =
                 pairLifetimeForBodies(contact.bodyA, contact.bodyB);
+            const unsigned long long shortContactId =
+                static_cast<unsigned long long>(mpe::makeContactId(contact) & 0xffffull);
 
             char contactLabel[224]{};
             if (penetrationWarning && !g_showContactLabels) {
                 std::snprintf(contactLabel,
                               sizeof(contactLabel),
-                              "PEN d%.3fm %s",
+                              "PEN id%04llx d%.3fm %s",
+                              shortContactId,
                               contact.penetrationDepth,
                               featureLabel);
             } else {
                 std::snprintf(contactLabel,
                               sizeof(contactLabel),
-                              "%s#%zu d%.3f w%.2f life%zu jn%.2f jt%.2f %s",
+                              "%s#%zu id%04llx d%.3f w%.2f life%zu jn%.2f jt%.2f %s",
                               penetrationWarning ? "PEN " : "",
                               i,
+                              shortContactId,
                               contact.penetrationDepth,
                               contact.weight,
                               pairLifetime,
@@ -1395,7 +1400,7 @@ void drawTextOverlay(HDC backDc,
     char statsStatus[360]{};
     std::snprintf(statsStatus,
                   sizeof(statsStatus),
-                  "last step: pairs %zu   proxies %zu   contacts %zu   pen %zu   velI %zu   velC %zu   vIsl %zu   blk %zu/%zu   posI %zu   posC %zu   pIsl %zu   post %zu/%zu   warm %zu   cache %zu",
+                  "last step: pairs %zu   proxies %zu   contacts %zu   pen %zu   velI %zu   velC %zu   vIsl %zu   nblk %zu/%zu   fblk %zu/%zu   posI %zu   posC %zu   pIsl %zu   post %zu/%zu   warm %zu   cache %zu",
                   stats.broadphasePairs,
                   stats.broadphaseProxies,
                   stats.contacts,
@@ -1405,6 +1410,8 @@ void drawTextOverlay(HDC backDc,
                   stats.velocityIslandSolves,
                   stats.velocityNormalBlockSolves,
                   stats.postPositionNormalBlockSolves,
+                  stats.velocityFrictionBlockSolves,
+                  stats.postPositionFrictionBlockSolves,
                   stats.positionIterations,
                   stats.positionContacts,
                   stats.positionIslandSolves,

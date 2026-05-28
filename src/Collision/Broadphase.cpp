@@ -22,6 +22,10 @@ bool passesCollisionFilter(const RigidBody& bodyA, const RigidBody& bodyB) {
     return bodyA.canCollideWith(bodyB);
 }
 
+BodyId bodyId(const RigidBody* body) {
+    return body ? body->getId() : 0;
+}
+
 Vec3 absVec3(const Vec3& value) {
     return Vec3(std::fabs(value.x), std::fabs(value.y), std::fabs(value.z));
 }
@@ -97,18 +101,20 @@ bool BroadphaseCache::PairKey::operator==(const PairKey& rhs) const {
 }
 
 std::size_t BroadphaseCache::PairKeyHash::operator()(const PairKey& key) const {
-    std::size_t seed = std::hash<const RigidBody*>{}(key.bodyA);
-    seed ^= std::hash<const RigidBody*>{}(key.bodyB) + 0x9e3779b9u + (seed << 6) + (seed >> 2);
+    std::size_t seed = std::hash<BodyId>{}(key.bodyA);
+    seed ^= std::hash<BodyId>{}(key.bodyB) + 0x9e3779b9u + (seed << 6) + (seed >> 2);
     return seed;
 }
 
 BroadphaseCache::PairKey BroadphaseCache::makePairKey(const RigidBody* bodyA,
                                                       const RigidBody* bodyB) {
-    if (std::less<const RigidBody*>{}(bodyB, bodyA)) {
-        return PairKey{bodyB, bodyA};
+    const BodyId idA = bodyId(bodyA);
+    const BodyId idB = bodyId(bodyB);
+    if (idB < idA) {
+        return PairKey{idB, idA};
     }
 
-    return PairKey{bodyA, bodyB};
+    return PairKey{idA, idB};
 }
 
 BroadphaseCache::Proxy* BroadphaseCache::findProxy(RigidBody* body) {
